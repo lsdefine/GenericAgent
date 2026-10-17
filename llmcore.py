@@ -313,6 +313,91 @@ class _DsmlStreamFilter:
         out = _strip_dsml_markers(self.buf); self.buf = ''
         return out
 
+# --- text-channel tool-call recovery -------------------------------------------
+# The model sometimes writes the call as literal markup in the assistant *text*
+# channel instead of returning a real tool_call, e.g. "<code_run><parameter
+# name=\"script\">...</parameter></code_run>", or the truncated "<code_run\">" that
+# ends a turn.  Nothing executes, no tool_calls come back, and the agent loop stops
+# silently (the #804 / #837 family).  These helpers recover that trailing markup.
+_TEXT_CALL_TAG = re.compile(r'<\s*([A-Za-z_][\w\-]*)\s*([^<>]*?)/?\s*>', re.S)
+_TEXT_PARAM = re.compile(r'<\s*parameter\s+name\s*=\s*["\']([^"\']+)["\']\s*>(.*?)<\s*/\s*parameter\s*>', re.S | re.I)
+_TEXT_ATTR = re.compile(r'([A-Za-z_][\w\-]*)\s*=\s*("([^"]*)"|\'([^\']*)\')')
+
+def _text_tag_args(attrs):
+    out = {}
+    for m in _TEXT_ATTR.finditer(attrs or ''):
+        out[m.group(1)] = m.group(3) if m.group(3) is not None else m.group(4)
+    return out
+
+def _text_call_body(name, body):
+    body = (body or '').strip()
+    if not body: return None
+    if body.startswith('{'):
+        obj = None
+        for candidate in (body, body.replace('\\n', '\n').replace('\\"', '"')):
+            try: obj = json.loads(candidate); break
+            except Exception: continue
+        if isinstance(obj, dict):
+            if isinstance(obj.get('arguments'), dict): return obj['arguments']
+            if isinstance(obj.get('input'), dict): return obj['input']
+            return obj
+        return None
+    params = _TEXT_PARAM.findall(body)
+    if params: return {k: v.strip() for k, v in params}
+    return {'script': body} if name == 'code_run' else None
+
+def split_text_tool_calls(text, tool_names):
+    """Recover a tool call the model emitted as markup in the text channel.
+
+    Only *trailing* markup is considered: a leaked call is the last thing a turn
+    produces, so code samples quoted earlier in the reply are left alone.
+
+    Returns (calls, partial):
+      calls   -- [(name, args), ...] parsed from the trailing markup (executable)
+      partial -- True when the turn ends with an unterminated opening tag, e.g.
+                 '<code_run">'; the model meant to call but the call never completed
+    """
+    if not text or not tool_names: return [], False
+    tail = text.rstrip()
+    if not tail.endswith('>'):
+        m = re.search(r'<\s*([A-Za-z_][\w\-]*)\s*[^<>]*$', tail)
+        if m and (m.group(1) in tool_names or m.group(1) in ('tool_use', 'tool_call')):
+            return [], True
+        return [], False
+    last = None
+    for m in _TEXT_CALL_TAG.finditer(tail):
+        if m.group(1) in tool_names or m.group(1) in ('tool_use', 'tool_call'): last = m
+    if last is None: return [], False
+    name = last.group(1)
+    close = '</%s>' % name
+    end = tail.find(close, last.end())
+    if name in ('tool_use', 'tool_call'):
+        if end < 0: return [], True
+        if tail[end + len(close):].strip(): return [], False
+        try: obj = json.loads(tail[last.end():end].strip())
+        except Exception: return [], True
+        if not isinstance(obj, dict): return [], True
+        cname = obj.get('name') or obj.get('tool')
+        cargs = obj.get('arguments', obj.get('input', obj.get('args', {})))
+        if isinstance(cargs, str):
+            try: cargs = json.loads(cargs)
+            except Exception: return [], True
+        if cname in tool_names and isinstance(cargs, dict): return [(cname, cargs)], False
+        return [], False
+    if end < 0:
+        # opening tag closed but body never came: '<code_run">' / '<code_run>'
+        body = tail[last.end():].strip()
+        if not body: return [], True
+        args = _text_call_body(name, body)
+        if args is None: return [], True
+        args.update(_text_tag_args(last.group(2)))
+        return [(name, args)], False
+    if tail[end + len(close):].strip(): return [], False   # text follows: not a leaked call
+    args = _text_call_body(name, tail[last.end():end])
+    if args is None: return [], True
+    args.update(_text_tag_args(last.group(2)))
+    return [(name, args)], False
+
 def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
     """Parse OpenAI SSE stream (chat_completions or responses API).
     Yields text chunks, returns list[content_block].
@@ -323,13 +408,14 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
     content_text = ""
     if api_mode == "responses":
         seen_delta = False; fc_buf = {}; current_fc_idx = None; reasoning_text = ""
+        saw_terminal = False; saw_done = False
         dsml_f = _DsmlStreamFilter()
         for line in resp_lines:
             if not line: continue
             line = line.decode('utf-8', errors='replace') if isinstance(line, bytes) else line
             if not line.startswith("data:"): continue
             data_str = line[5:].lstrip()
-            if data_str == "[DONE]": break
+            if data_str == "[DONE]": saw_done = True; break
             try: evt = json.loads(data_str)
             except: continue
             etype = evt.get("type", "")
@@ -351,6 +437,14 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                     idx = evt.get("output_index", 0)
                     fc_buf[idx] = {"id": item.get("call_id", item.get("id", "")), "name": item.get("name", ""), "args": ""}
                     current_fc_idx = idx
+            elif etype == "response.output_item.done":
+                # Not every gateway emits output_item.added; take the final item snapshot too.
+                item = evt.get("item", {})
+                if item.get("type") == "function_call":
+                    idx = evt.get("output_index", len(fc_buf))
+                    fc_buf.setdefault(idx, {"id": item.get("call_id", item.get("id", "")), "name": item.get("name", ""), "args": ""})
+                    if item.get("arguments"): fc_buf[idx]["args"] = item["arguments"]
+                    current_fc_idx = idx
             elif etype == "response.function_call_arguments.delta":
                 idx = evt.get("output_index", current_fc_idx or 0)
                 if idx in fc_buf: fc_buf[idx]["args"] += evt.get("delta", "")
@@ -364,20 +458,36 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
                 break
             elif etype == "response.completed":
-                usage = evt.get("response", {}).get("usage", {})
+                saw_terminal = True
+                resp_obj = evt.get("response") or {}
+                usage = resp_obj.get("usage", {})
                 _record_usage(usage, api_mode)
+                # Some gateways omit delta events and only ship the final snapshot here;
+                # without this fallback both text and tool calls are silently dropped.
+                for item in resp_obj.get("output") or []:
+                    itype = item.get("type")
+                    if itype == "function_call":
+                        idx = item.get("output_index", len(fc_buf))
+                        fc_buf.setdefault(idx, {"id": item.get("call_id", item.get("id", "")), "name": item.get("name", ""), "args": ""})
+                        if item.get("arguments"): fc_buf[idx]["args"] = item["arguments"]
+                    elif itype == "message" and not seen_delta:
+                        for c in item.get("content") or []:
+                            if c.get("type") in ("output_text", "text") and c.get("text"):
+                                content_text += c["text"]; yield dsml_f.feed(c["text"])
                 break
             elif etype == "response.incomplete":
                 # DeepSeek/OpenAI responses stream may end here (no [DONE]); treat as valid terminal,
-                # record usage and surface a truncation marker instead of an empty-response retry storm.
+                # record usage and surface a truncation marker so a half-written turn is never silent
+                # (issue #837: a reply stopping mid-tool-call used to look like a normal answer).
+                saw_terminal = True
                 usage = (evt.get("response") or {}).get("usage", {})
                 _record_usage(usage, api_mode)
                 reason = ((evt.get("response") or {}).get("incomplete_details") or {}).get("reason", "") or "unknown"
-                if not content_text and not fc_buf:
-                    marker = f"[!!! output truncated: {reason}]"
-                    content_text += marker; yield marker
+                marker = f"[!!! output truncated: {reason}]"
+                content_text += marker; yield marker
                 break
             elif etype == "response.failed":
+                saw_terminal = True
                 usage = (evt.get("response") or {}).get("usage", {})
                 _record_usage(usage, api_mode)
                 err = ((evt.get("response") or {}).get("error") or {})
@@ -385,6 +495,11 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 _raise_if_retryable_overload(emsg)
                 if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
                 break
+        if not saw_terminal and not saw_done and (content_text or fc_buf):
+            # Stream died without any terminal event (connection reset, proxy cutoff, server bug).
+            # Say so instead of letting a truncated turn look like a finished answer.
+            marker = "[!!! stream ended without a terminal event]"
+            content_text += marker; yield marker
         if (rest := dsml_f.flush()):
             content_text += rest; yield rest
         blocks = []

@@ -273,7 +273,10 @@ def _try_parse_tool_args(raw):
         return parsed
     return [{"_raw": raw}]
 
-def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
+def _gemini_call_signature(tc):
+    return ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
+
+def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
     """Parse OpenAI SSE stream (chat_completions or responses API).
     Yields text chunks, returns list[content_block].
     content_block: {type:'text', text:str} | {type:'tool_use', id:str, name:str, input:dict}
@@ -374,11 +377,12 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
                 idx = tc.get("index", 0)
                 has_name = bool(tc.get("function", {}).get("name"))
                 if idx not in tc_buf:
-                    if has_name or not tc_buf: tc_buf[idx] = {"id": tc.get("id") or '', "name": "", "args": ""}
+                    if has_name or not tc_buf or (gemini and "index" in tc): tc_buf[idx] = {"id": tc.get("id") or '', "name": "", "args": ""}
                     else: idx = max(tc_buf)
                 if has_name: tc_buf[idx]["name"] = tc["function"]["name"]
                 if tc.get("function", {}).get("arguments"): tc_buf[idx]["args"] += tc["function"]["arguments"]
                 if tc.get("id") and not tc_buf[idx]["id"]: tc_buf[idx]["id"] = tc["id"]
+                if gemini and (sig := _gemini_call_signature(tc)): tc_buf[idx]["_gemini_signature"] = sig
             usage = evt.get("usage")
             if usage: _record_usage(usage, api_mode)
         blocks = []
@@ -391,6 +395,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions"):
                 bid = tc["id"] or ''
                 if len(inps) > 1: bid = f"{bid}_{i}" if bid else f"split_{i}"
                 blocks.append({"type": "tool_use", "id": bid, "name": tc["name"], "input": inp})
+                if i == 0 and "_gemini_signature" in tc: blocks[-1]["_gemini_signature"] = tc["_gemini_signature"]
         return blocks
 
 def _record_usage(usage, api_mode):
@@ -418,7 +423,7 @@ def _record_usage(usage, api_mode):
     else: return
     STATS.update(inp=inp, cached=cached, out=out)
     
-def _parse_openai_json(data, api_mode="chat_completions"):
+def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
     blocks = []
     if api_mode == "responses":
         _record_usage(data.get("usage") or {}, api_mode)
@@ -460,6 +465,7 @@ def _parse_openai_json(data, api_mode="chat_completions"):
             try: args = json.loads(fn.get("arguments", "")) if fn.get("arguments") else {}
             except: args = {"_raw": fn.get("arguments", "")}
             blocks.append({"type": "tool_use", "id": tc.get("id", ""), "name": fn.get("name", ""), "input": args})
+            if gemini and (sig := _gemini_call_signature(tc)): blocks[-1]["_gemini_signature"] = sig
     return blocks
 
 def _stamp_oai_cache_markers(messages, model):
@@ -557,7 +563,7 @@ def _codex_client_metadata(sess, model, headers):
     return {"x-codex-window-id": wid, "x-codex-installation-id": iid, "session_id": _RESP_CACHE_KEY, "thread_id": _RESP_CACHE_KEY,
             "turn_id": tid, "root_turn_id": tid, "x-codex-turn-metadata": json.dumps(meta, separators=(',', ':'))}
 
-def _openai_stream(sess, messages):
+def _openai_stream(sess, messages, gemini=False):
     model, api_mode = sess.model, sess.api_mode
     ml = model.lower()
     temperature = sess.temperature
@@ -565,6 +571,7 @@ def _openai_stream(sess, messages):
     elif 'minimax' in ml: temperature = max(0.01, min(temperature, 1.0))  # MiniMax requires temp in (0, 1]
     headers = {"Authorization": f"Bearer {sess.api_key}", "Content-Type": "application/json", "Accept": "text/event-stream", 'originator': 'codex_exec'}
     headers["User-Agent"] = sess.user_agent
+    if gemini and not sess.stream: headers["Accept"] = "application/json"
     if api_mode == "responses":
         url = auto_make_url(sess.api_base, "responses")
         payload = {"model": model, "input": _to_responses_input(messages), "stream": sess.stream, "store": False, "prompt_cache_key": _RESP_CACHE_KEY,
@@ -584,7 +591,7 @@ def _openai_stream(sess, messages):
     tools = getattr(sess, 'tools', None)
     if tools: payload["tools"] = _prepare_oai_tools(tools, api_mode)
     if sess.service_tier: payload["service_tier"] = sess.service_tier
-    parse_fn = (lambda r: _parse_openai_sse(r.iter_lines(), api_mode)) if sess.stream else (lambda r: _parse_openai_json(r.json(), api_mode))
+    parse_fn = (lambda r: _parse_openai_sse(r.iter_lines(), api_mode, gemini)) if sess.stream else (lambda r: _parse_openai_json(r.json(), api_mode, gemini))
     return (yield from _stream_with_retry(sess, url, headers, payload, parse_fn))
         
 def _prepare_oai_tools(tools, api_mode="chat_completions"):
@@ -634,7 +641,7 @@ def _to_responses_input(messages):
     return result
 
 
-def _msgs_claude2oai(messages):
+def _msgs_claude2oai(messages, gemini=False):
     result = []
     for msg in messages:
         role = msg.get("role", "user")
@@ -651,6 +658,8 @@ def _msgs_claude2oai(messages):
                         "id": b.get("id") or '', "type": "function",
                         "function": {"name": b.get("name", ""), "arguments": json.dumps(b.get("input", {}), ensure_ascii=False)}
                     })
+                    if gemini and (sig := b.get("_gemini_signature")):
+                        tool_calls[-1]["extra_content"] = {"google": {"thought_signature": sig}}
             m = {"role": "assistant"}
             if reasoning: m["reasoning_content"] = reasoning
             if text_parts: m["content"] = text_parts
@@ -828,6 +837,11 @@ class NativeClaudeSession(BaseSession):
         if self.max_tokens is None: self.max_tokens = 8192
         model = self.model
         messages = _fix_messages(messages)
+        # A native mixin may carry Google tool metadata in its shared history.
+        for m in messages:
+            for i, b in enumerate(m['content']):
+                if isinstance(b, dict) and '_gemini_signature' in b:
+                    m['content'][i] = {k: v for k, v in b.items() if k != '_gemini_signature'}
         if 'claude' in model.lower(): messages = _drop_unsigned_thinking(messages)
         messages = _ensure_thinking_blocks(messages, self.model)
         beta_parts = ["claude-code-20250219", "interleaved-thinking-2025-05-14", "redact-thinking-2026-02-12", "thinking-token-count-2026-05-13", "context-management-2025-06-27", "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07", "effort-2025-11-24", "fallback-credit-2026-06-01"]
@@ -901,7 +915,8 @@ class NativeOAISession(NativeClaudeSession):
     def raw_ask(self, messages):
         messages = _fix_messages(messages)
         messages = _ensure_thinking_blocks(messages, self.model)
-        return (yield from _openai_stream(self, _msgs_claude2oai(messages)))
+        gemini = self.api_mode == "chat_completions" and "gemini" in self.model.lower()
+        return (yield from _openai_stream(self, _msgs_claude2oai(messages, gemini), gemini))
 
 def openai_tools_to_claude(tools):
     """[{type:'function', function:{name,description,parameters}}] → [{name,description,input_schema}]."""

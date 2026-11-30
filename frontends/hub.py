@@ -16,10 +16,10 @@ TITLE_MIN = 12                    # a too short last input gets the previous one
 NOISE = re.compile(r'\**LLM Running \(Turn \d+\) \.\.\.\**|`{3,}.*?`{3,}|<thinking>.*?</thinking>', re.DOTALL)
 
 class HubClient:
-    def __init__(self, name, put_task=None, get_outputs=None, abort=None, state=None, on_ev=None, sub=(), fixed=False, llm=None, inject=None):
+    def __init__(self, name, put_task=None, get_outputs=None, abort=None, state=None, on_ev=None, sub=(), fixed=False, llm=None, inject=None, extra_ops=None):
         self.name, self.put_task, self.get_outputs, self.abort, self.llm, self.inject = name, put_task, get_outputs, abort, llm, inject
-        self.state, self.on_ev, self.sub, self.fixed = state or dict, on_ev, list(sub), fixed  # fixed -> stable name
-        self._closed, self._task = False, None
+        self.state, self.on_ev, self.sub, self.fixed, self.extra_ops = state or dict, on_ev, list(sub), fixed, extra_ops or {}  # fixed -> stable name
+        self._closed, self._task, self._wt, self._host_q = False, None, None, None
         self._tc, self._ws, self._lp = {}, None, None   # (i,j) -> (fp, title): a finished step is never re-scanned
     def emit(self, topic, data=None, to=None):          # thread-safe fire-and-forget from the host thread
         if self._ws and self._lp: asyncio.run_coroutine_threadsafe(self._ws.send(json.dumps(
@@ -47,8 +47,17 @@ class HubClient:
                                               'fixed': self.fixed, 'caps': caps, 'sub': self.sub}))
                     async for raw in ws: await self._on_cmd(ws, json.loads(raw))
             except Exception: pass         # silent: the hub is optional, it must not disturb the host
+            if self._wt: self._wt.cancel(); self._wt = None
             self._ws = None
             await asyncio.sleep(5)
+    async def _watch(self, was=None):
+        fp = lambda: (bool(self.state().get('run')), len(o := self.get_outputs() or []), len(o[-1].get('outputs') or []) if o else 0)
+        was2, n, m = fp(); was = was2 if was is None else was
+        while True:
+            await asyncio.sleep(1)
+            cur, n2, m2 = fp()
+            if not cur and (was or n2 > n or (n2 == n and m2 > m)): self.emit('idle')
+            was, n, m = cur, n2, m2
     def _stitle(self, i, j, s):
         s, e = s or '', self._tc.get((i, j))
         fp = (len(s), s[:24] + s[-24:])    # memoised on length+edges: guards index reuse after /clear
@@ -85,16 +94,27 @@ class HubClient:
         op = c.get('op'); data = {'error': f'unknown op {op}', 'code': 'badop'}
         if op == 'ev': return self.on_ev and self.on_ev(c)      # bus push: no reply, must not block the reader
         if op in ('get', 'seg'): data = await asyncio.to_thread(self._build if op == 'get' else self._seg, c)
-        elif op == 'put_task': data = (c.get('text') and await asyncio.to_thread(self.put_task, c['text'])) or {'ok': 1}
+        elif op == 'put_task':
+            t = c.get('text')
+            if t and c.get('src') == 'host' and self._host_q is not None: self._host_q.append(t)
+            data = (t and await asyncio.to_thread(self.put_task, t)) or {'ok': 1}
+            if isinstance(data, dict) and data.get('error') and self._host_q and t in self._host_q: self._host_q.remove(t)
         elif op == 'abort': data = (await asyncio.to_thread(self.abort) or {'ok': 1}) if self.abort else {'error': 'no abort hook', 'code': 'nosupport'}
         elif op == 'llm': data = await asyncio.to_thread(self.llm, c.get('no')) if self.llm else {'error': 'no llm hook', 'code': 'nosupport'}
         elif op == 'inject': data = (await asyncio.to_thread(self.inject, c.get('kind'), c.get('text')) or {'ok': 1}) if self.inject else {'error': 'no inject hook', 'code': 'nosupport'}
+        elif op == 'watch':
+            run = bool(self.state().get('run'))
+            if c.get('on') and not (self._wt and not self._wt.done()): self._wt = asyncio.create_task(self._watch(run))
+            elif not c.get('on') and self._wt: self._wt.cancel(); self._wt = None
+            data = {'ok': 1, 'run': run}
+        elif op in self.extra_ops: data = await asyncio.to_thread(self.extra_ops[op], c)
         after_reply = data if callable(data) else None  # deferred host action, e.g. exit after acknowledgement
         await ws.send(json.dumps({'op': 'r', 'id': c.get('id'), 'name': self.name, 'data': {'ok': 1} if after_reply else data}, default=str))
         if after_reply: await asyncio.to_thread(after_reply)
 
 _ROUTES = {'put': ('POST', 'put'), 'abort': ('POST', 'abort'), 'intervene': ('POST', 'intervene'), 'keyinfo': ('POST', 'keyinfo'),
-           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'messages': ('GET', 'messages')}
+           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
+           'host': ('POST', 'host'), 'unhost': ('DELETE', 'host')}
 def call(name=None, op='peers', timeout=20, **kw):
     """Drive any registered GA over HTTP (token from temp/.hub_token), e.g. from another GA:
     hub.call('stapp-123', 'intervene', text=...) | 'keyinfo' (running only) | 'put' (idle only) | 'abort' | 'messages' | 'llm', no=N"""
@@ -102,6 +122,8 @@ def call(name=None, op='peers', timeout=20, **kw):
     tok = os.environ.get('GA_HUB_TOKEN') or open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                                               'temp', '.hub_token'), encoding='utf-8').read().strip()
     if op == 'peers': method, path = 'GET', '/api/peers'
+    elif op == 'hosts': method, path = 'GET', '/api/host'
+    elif op == 'seg': method, path = 'GET', f'/api/{urllib.parse.quote(name)}/seg/{kw.pop("i")}/{kw.pop("j")}'
     else: method, sub = _ROUTES[op]; path = f'/api/{urllib.parse.quote(name)}/{sub}'
     q = {'t': tok, **(kw if method == 'GET' else {})}
     req = urllib.request.Request(f'http://127.0.0.1:{WEB_PORT}{path}?{urllib.parse.urlencode(q)}', method=method,
@@ -124,7 +146,7 @@ def serve():
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      creationflags=0x08000008 if os.name == 'nt' else 0)   # DETACHED | NO_WINDOW
 
-def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=None, llm=None, inject=None):
+def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=None, llm=None, inject=None, on_ev=None, sub=(), fixed=False, extra_ops=None):
     """One line to wire a GA host: `hub.connect(agent, 'stapp')`; any hook can still be overridden.
     Default put refuses while the agent is busy (a remote must not cut in line), else it parks
     plain text in agent._hub_inbox; the UI feeds it through its own input entrance when idle,
@@ -149,12 +171,26 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
         try: serve()                                   # best effort: bring up a local hub if none is listening
         except Exception: pass
         if not hasattr(agent, '_hub_inbox'): agent._hub_inbox = []
+        host_q, orig_put, orig_abort = [], getattr(agent, 'put_task', None), getattr(agent, 'abort', None)
         agent._hub = HubClient(name or getattr(agent, 'name', 'agent'), put_task or _put,
-                               get_outputs or (lambda: agent.all_outputs), abort or agent.abort,
+                               get_outputs or (lambda: agent.all_outputs), abort or orig_abort,
                                llm=llm or (_llm if hasattr(agent, 'list_llms') else None),
                                inject=inject or (_inject if hasattr(agent, 'intervene') else None),
                                state=lambda: {'run': bool(getattr(agent, 'is_running', False)),
-                                              'llm': getattr(getattr(agent, 'llmclient', None), 'name', '')})
+                                              'llm': getattr(getattr(agent, 'llmclient', None), 'name', '')},
+                               on_ev=on_ev, sub=sub, fixed=fixed, extra_ops=extra_ops)
+        agent._hub._host_q = host_q
+        if callable(orig_put):
+            def _wput(q, *a, **k):
+                if q in host_q: host_q.remove(q)
+                elif k.get('source') != 'host' and agent._hub._wt: agent._hub.emit('user_act', {'kind': 'put'})
+                return orig_put(q, *a, **k)
+            agent.put_task = _wput
+        if callable(orig_abort):
+            def _wabort(*a, **k):
+                if agent._hub._wt: agent._hub.emit('user_act', {'kind': 'abort'})
+                return orig_abort(*a, **k)
+            agent.abort = _wabort
         return agent._hub.start()
     except Exception: return None
 
@@ -239,6 +275,7 @@ if __name__ == '__main__':
         finally:
             if name and peers.get(name) is ws:      # never evict the successor that replaced us
                 peers.pop(name, None); meta.pop(name, None); print(f'[-] {name} ({len(peers)} online)')
+                await fan({'topic': 'gone'}, name)
     @app.get('/api/peers')
     async def api_peers(psig: str = None):   # psig given -> {same:1} while the row set holds (no psig = full list)
         now = time.time()
@@ -273,15 +310,44 @@ if __name__ == '__main__':
         return {'ok': 1, 'name': f'phone-{p.pid}'}
     @app.post('/api/{name}/put')
     async def api_put(name: str, body: dict):
-        t = body.get('text', '')
+        t, src = body.get('text', ''), body.get('src')
         if not isinstance(t, str): return JSONResponse({'error': 'text must be a string', 'code': 'badop'}, 400)
-        return out(await ask(name, {'op': 'put_task', 'text': t}))
+        if src != 'host': await fan({'topic': 'user_act', 'data': {'kind': 'put'}}, name)
+        return out(await ask(name, {'op': 'put_task', 'text': t, 'src': src}))
     @app.post('/api/{name}/intervene')
     async def api_intervene(name: str, body: dict): return out(await ask(name, {'op': 'inject', 'kind': 'intervene', 'text': body.get('text')}))
     @app.post('/api/{name}/keyinfo')
     async def api_keyinfo(name: str, body: dict): return out(await ask(name, {'op': 'inject', 'kind': 'keyinfo', 'text': body.get('text')}))
     @app.post('/api/{name}/abort')
-    async def api_abort(name: str): return out(await ask(name, {'op': 'abort'}))
+    async def api_abort(name: str):
+        await fan({'topic': 'user_act', 'data': {'kind': 'abort'}}, name)
+        return out(await ask(name, {'op': 'abort'}))
+    @app.post('/api/{name}/watch')
+    async def api_watch(name: str, body: dict): return out(await ask(name, {'op': 'watch', 'on': int(bool(body.get('on', 1)))}))
+    host_lk = asyncio.Lock()
+    async def ensure_host():
+        if 'host' in peers: return True
+        async with host_lk:
+            if 'host' in peers: return True
+            import subprocess
+            env = {**os.environ, 'GA_HUB_PORT': str(PORT), 'GA_HUB_WEB_PORT': str(WEB_PORT), 'GA_HUB_TOKEN': TOKEN, 'GA_HUB': f'ws://127.0.0.1:{PORT}/ws'}
+            subprocess.Popen([sys.executable, os.path.join(HERE, 'hub_host.py')], cwd=os.path.dirname(HERE), env=env,
+                             close_fds=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=0x08000008 if os.name == 'nt' else 0)
+            for _ in range(80):
+                if 'host' in peers: return True
+                await asyncio.sleep(0.1)
+            return False
+    @app.get('/api/host')
+    async def api_hosts(): return await ask('host', {'op': 'host', 'act': 'list'}) if 'host' in peers else {}
+    @app.post('/api/{name}/host')
+    async def api_host(name: str, body: dict):
+        if name not in peers: return JSONResponse({'error': f'peer {name} offline', 'code': 'offline'}, 404)
+        if not await ensure_host(): return JSONResponse({'error': 'host start timeout', 'code': 'timeout'}, 504)
+        return out(await ask('host', {'op': 'host', 'act': 'start', 'peer': name, 'objective': body.get('objective', '')}))
+    @app.delete('/api/{name}/host')
+    async def api_unhost(name: str):
+        return out(await ask('host', {'op': 'host', 'act': 'stop', 'peer': name})) if 'host' in peers else {'ok': 1}
     @app.get('/api/{name}/llms')
     async def api_llms(name: str): return out(await ask(name, {'op': 'llm'}))
     @app.post('/api/{name}/llm')

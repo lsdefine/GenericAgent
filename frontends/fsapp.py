@@ -701,15 +701,57 @@ class _TaskCard:
         if not self._push():
             self._fallback_text(f"❌ {msg}", final=True)
 
+    def wait(self, text):
+        self.status = "⏳ 等待回复"
+        self.final = text or "请回复本题。正在等待你的回答。"
+        pushed = self._push()
+        send_message(self.rid, text, receive_id_type=self.rtype)
+        return pushed
 
-def _make_task_hook(card, task_id, on_final):
-    """飞书任务 hook：每轮 patch 卡片状态；结束触发 on_final(raw) 处理附件。"""
+
+def _extract_ask_user_event(ctx):
+    exit_reason = (ctx or {}).get("exit_reason") or {}
+    if exit_reason.get("result") != "EXITED":
+        return None
+    payload = exit_reason.get("data")
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("status") != "INTERRUPT" or payload.get("intent") != "HUMAN_INTERVENTION":
+        return None
+    data = payload.get("data")
+    if not isinstance(data, dict):
+        return None
+    question = str(data.get("question") or "").strip()
+    raw = data.get("candidates") or []
+    if not isinstance(raw, (list, tuple)):
+        raw = []
+    candidates = [str(c).strip() for c in raw if c is not None and str(c).strip()]
+    if not question and not candidates:
+        return None
+    return {"question": question or "请选择下一步操作：", "candidates": candidates}
+
+
+def _render_ask_user_text(event):
+    lines = [event["question"]]
+    if event.get("candidates"):
+        lines.append("")
+        lines.extend(f"{i}. {c}" for i, c in enumerate(event["candidates"], 1))
+    lines += ["", "请回复本题。正在等待你的回答。"]
+    return "\n".join(lines)
+
+
+def _make_task_hook(card, task_id, on_final, on_ask=None):
+    """飞书任务 hook：每轮 patch 卡片；ask_user 中断走 on_ask，其它结束走 on_final。"""
     def hook(ctx):
         try:
             parent = getattr(ctx.get("self"), "parent", None)
             if getattr(parent, "_fs_active_task_id", None) != task_id:
                 return
             if ctx.get('exit_reason'):
+                event = _extract_ask_user_event(ctx)
+                if event and on_ask:
+                    on_ask(event)
+                    return
                 resp = ctx.get('response')
                 raw = resp.content if hasattr(resp, 'content') else str(resp)
                 on_final(raw)
@@ -745,7 +787,7 @@ class FeishuApp(AgentChatMixin):
         task_id = f"{chat_id}_{uuid.uuid4().hex}"
         hook_key = f"fs_{task_id}"
         card = _TaskCard(rid, receive_id_type)
-        result = {"raw": None, "sent": False}
+        result = {"raw": None, "sent": False, "ask": False}
         finish_lock = threading.Lock()
 
         def _finish(raw):
@@ -757,11 +799,21 @@ class FeishuApp(AgentChatMixin):
             card.done(_display_text(raw))
             _send_generated_files(rid, raw, receive_id_type=receive_id_type)
 
+        def _ask(event):
+            text = _render_ask_user_text(event)
+            with finish_lock:
+                if result["sent"]:
+                    return
+                result["raw"] = text
+                result["sent"] = True
+                result["ask"] = True
+            card.wait(text)
+
         try:
             await asyncio.to_thread(card.start)
             if not hasattr(self.agent, '_turn_end_hooks'):
                 self.agent._turn_end_hooks = {}
-            self.agent._turn_end_hooks[hook_key] = _make_task_hook(card, task_id, _finish)
+            self.agent._turn_end_hooks[hook_key] = _make_task_hook(card, task_id, _finish, _ask)
             self.agent._fs_active_task_id = task_id
             dq = self.agent.put_task(f"{FILE_HINT}\n\n{text}", source=self.source, images=images or None)
             start = time.time()
@@ -771,7 +823,8 @@ class FeishuApp(AgentChatMixin):
                 except Q.Empty:
                     item = None
                 if item and "done" in item:
-                    await asyncio.to_thread(_finish, item.get("done", ""))
+                    if not result.get("ask"):
+                        await asyncio.to_thread(_finish, item.get("done", ""))
                     break
                 if time.time() - start > AGENT_TIMEOUT_SEC:
                     self.agent.abort()

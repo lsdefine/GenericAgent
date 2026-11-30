@@ -1,6 +1,4 @@
-# Desktop is maintained separately. Local files are not part of this repository.
 /*
 !/.gitignore
-!/README.md
 !/chat-view.js
 !/chat.css

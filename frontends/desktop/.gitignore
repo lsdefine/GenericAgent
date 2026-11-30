@@ -2,3 +2,5 @@
 /*
 !/.gitignore
 !/README.md
+!/chat-view.js
+!/chat.css

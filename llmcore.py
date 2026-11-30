@@ -358,6 +358,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
         return blocks
     else:
         tc_buf = {}  # index -> {id, name, args}
+        last_usage = None
         reasoning_text = ""
         for line in resp_lines:
             if not line: continue
@@ -383,8 +384,8 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 if tc.get("function", {}).get("arguments"): tc_buf[idx]["args"] += tc["function"]["arguments"]
                 if tc.get("id") and not tc_buf[idx]["id"]: tc_buf[idx]["id"] = tc["id"]
                 if gemini and (sig := _gemini_call_signature(tc)): tc_buf[idx]["_gemini_signature"] = sig
-            usage = evt.get("usage")
-            if usage: _record_usage(usage, api_mode)
+            last_usage = evt.get("usage") or last_usage
+        _record_usage(last_usage, api_mode)
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
         if content_text: blocks.append({"type": "text", "text": content_text})

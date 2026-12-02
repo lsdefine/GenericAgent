@@ -357,7 +357,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 blocks.append({"type": "tool_use", "id": bid, "name": fc["name"], "input": inp})
         return blocks
     else:
-        tc_buf = {}  # index -> {id, name, args}
+        tc_buf = {}  # index -> [{id, name, args}, ...]
         last_usage = None
         reasoning_text = ""
         for line in resp_lines:
@@ -375,22 +375,26 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
             if delta.get("content"):
                 text = delta["content"]; content_text += text; yield text
             for tc in (delta.get("tool_calls") or []):
-                idx = tc.get("index", 0)
-                has_name = bool(tc.get("function", {}).get("name"))
+                idx, tc_id, fn = tc.get("index", 0), tc.get("id") or "", tc.get("function") or {}
+                name = fn.get("name") or ""
                 if idx not in tc_buf:
-                    if has_name or not tc_buf or (gemini and "index" in tc): tc_buf[idx] = {"id": tc.get("id") or '', "name": "", "args": ""}
+                    if name or not tc_buf or (gemini and "index" in tc): tc_buf[idx] = []
                     else: idx = max(tc_buf)
-                if has_name: tc_buf[idx]["name"] = tc["function"]["name"]
-                if tc.get("function", {}).get("arguments"): tc_buf[idx]["args"] += tc["function"]["arguments"]
-                if tc.get("id") and not tc_buf[idx]["id"]: tc_buf[idx]["id"] = tc["id"]
-                if gemini and (sig := _gemini_call_signature(tc)): tc_buf[idx]["_gemini_signature"] = sig
+                cur = tc_buf[idx][-1] if tc_buf[idx] else None
+                if not cur or (tc_id != cur["id"] if (tc_id and cur["id"]) else (
+                    bool(name and cur["name"]) and (name != cur["name"] or cur["args"].rstrip().endswith("}"))
+                )):
+                    cur = {"id": tc_id, "name": "", "args": ""}; tc_buf[idx].append(cur)
+                if name: cur["name"] = name
+                if fn.get("arguments"): cur["args"] += fn["arguments"]
+                if tc_id and not cur["id"]: cur["id"] = tc_id
+                if gemini and (sig := _gemini_call_signature(tc)): cur["_gemini_signature"] = sig
             last_usage = evt.get("usage") or last_usage
         _record_usage(last_usage, api_mode)
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
         if content_text: blocks.append({"type": "text", "text": content_text})
-        for idx in sorted(tc_buf):
-            tc = tc_buf[idx]
+        for tc in (c for idx in sorted(tc_buf) for c in tc_buf[idx]):
             inps = _try_parse_tool_args(tc["args"])
             for i, inp in enumerate(inps):
                 bid = tc["id"] or ''

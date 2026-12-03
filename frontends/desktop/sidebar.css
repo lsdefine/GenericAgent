@@ -514,3 +514,5 @@
 .ga-step-heading { color:var(--ui-text-primary,var(--foreground)); }
 .ga-step-turn { white-space:nowrap; color:var(--ui-text-secondary); font-size:.6875rem; }
 .ga-step-static { display:flex; align-items:baseline; gap:6px; padding:4px 6px 4px 24px; font-size:.8125rem; }
+
+.ga-step-markdown .ga-step-summary { font-weight:600; white-space:pre-wrap; }

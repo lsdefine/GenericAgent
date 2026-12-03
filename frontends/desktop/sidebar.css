@@ -530,3 +530,16 @@
 .ga-step-markdown .ga-tool-multiline { flex-basis:100%; }
 .ga-step-markdown .ga-tool-label { color:var(--ui-text-secondary); }
 .ga-step-markdown .ga-tool-field code,.ga-step-markdown .ga-code-fold pre code { font-size:inherit; padding:0; background:none; }
+
+/* Keep both sources within reach. Only cap local history when Hub rows exist. */
+.ga-session-section:has(> .ga-remote-list) { overflow:hidden; }
+.ga-session-section:has(> .ga-remote-list) > .ga-session-list {
+  min-height:0; overflow-y:auto; overscroll-behavior-y:contain; scrollbar-width:thin;
+}
+.ga-session-section:has(> .ga-remote-list > div:not(.ga-section-header)) > .ga-session-list {
+  flex:0 1 auto; max-height:min(161px,45%);
+}
+.ga-remote-list { min-height:0; flex:0 1 auto; overflow-y:auto; overscroll-behavior-y:contain; scrollbar-width:thin; }
+.ga-remote-list:has(> div:not(.ga-section-header)) { flex:1 1 0; }
+.ga-remote-list:not(:has(> div:not(.ga-section-header))) { flex-shrink:0; }
+.ga-remote-list > .ga-section-header { position:sticky; top:0; z-index:1; background:var(--semi-color-bg-0, Canvas); }

@@ -318,10 +318,20 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
     finally { lock.current=false;if(mounted.current){setPending(false);onRefresh();} }
   }
   const hint=!online?(en?'Not connected':'尚未连接'):!can?(en?'Action unavailable on this peer':'此会话不支持当前操作'):run?(en?'Task in progress':'远端任务运行中'):(en?'Message this session…':'给这个会话发消息…');
-  return h('footer',{className:'ga-remote-compose'},h('div',{'data-slot':'composer-surface'},h('div',{'data-slot':'composer-input-row'},
-    h('textarea',{'data-slot':'composer-rich-input',rows:2,'aria-label':en?'Remote message':'远端消息',placeholder:hint,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>setDraft(e.target.value),onKeyDown:e=>{
+  const editor=useRef(null);
+  useEffect(()=>{const el=editor.current;if(el){el.style.height='auto';el.style.height=el.scrollHeight+'px';}},[draft]);
+  const input = h('textarea',{'data-slot':'composer-rich-input',rows:1,ref:editor,'aria-label':en?'Remote message':'远端消息',placeholder:hint,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>setDraft(e.target.value),onKeyDown:e=>{
       if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229&&!run){e.preventDefault();act();}
-    }}),h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'})))),caps.includes('llm')&&h('div',{'data-slot':'composer-toolbar'},h(RemoteModels,{runtime,params,en,online,run}))),notice&&h('small',{role:'status'},notice));
+    }});
+  const send = h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'})));
+  return h('footer',{className:'ga-remote-compose'},
+    h('div',{'data-slot':'composer-surface'},
+      h('div',{'data-slot':'composer-input-row'},input),
+      h('div',{'data-slot':'composer-toolbar'},
+        h('div',{'data-slot':'composer-toolbar-left'}),
+        h('div',{'data-slot':'composer-toolbar-right'},
+          caps.includes('llm')&&h(RemoteModels,{runtime,params,en,online,run}), send))),
+    notice&&h('small',{role:'status'},notice));
 }
 function RemoteThread({runtime,params,lang}) {
   const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);

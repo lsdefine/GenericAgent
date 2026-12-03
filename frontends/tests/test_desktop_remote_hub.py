@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from aiohttp import web
-from frontends.desktop_remote_hub import RemoteDirectory
+from frontends.desktop.remote_hub import RemoteDirectory
 
 
 class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
@@ -82,7 +82,7 @@ class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
         for upstream, diagnostic in [(AsyncMock(side_effect=TimeoutError), 'TimeoutError'),
                                      (AsyncMock(return_value={}), 'invalid model list')]:
             d.get = upstream
-            with self.assertLogs('frontends.desktop_remote_hub', level='DEBUG') as logs:
+            with self.assertLogs('frontends.desktop.remote_hub', level='DEBUG') as logs:
                 with self.assertRaises(web.HTTPServiceUnavailable) as error:
                     await d.models(req)
             self.assertEqual(error.exception.text, 'Remote models unavailable')

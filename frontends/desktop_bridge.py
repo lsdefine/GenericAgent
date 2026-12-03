@@ -3006,7 +3006,7 @@ async def subscription_portal_handler(request):
 
 def create_app():
     app = web.Application(middlewares=[cors_middleware], client_max_size=500 * 1024 * 1024)
-    from desktop_remote_hub import install as install_remote_hub
+    from desktop.remote_hub import install as install_remote_hub
     install_remote_hub(app, manager.ga_root)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/status", status_handler)

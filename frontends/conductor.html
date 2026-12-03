@@ -515,7 +515,7 @@
       const tail = ()=>end === null ? items.length : end;
       const nearBottom = ()=>el.scrollHeight - el.scrollTop - el.clientHeight < 48;
       function go(value){ end = value; navigation = true; dirty = true; scheduleRender(); }
-      older.onclick = ()=>go(Math.max(pageSize, tail()-pageSize));
+      older.onclick = ()=>go(tail()-pageSize);
       newer.onclick = ()=>go(tail()+pageSize >= items.length ? null : tail()+pageSize);
       latest.onclick = ()=>go(null);
       function append(item){

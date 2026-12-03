@@ -1,0 +1,37 @@
+"""Read-only Hub directory contract; no live services or credentials required."""
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from aiohttp import web
+from frontends.desktop_remote_hub import RemoteDirectory
+
+
+class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_unique_online_get_sessions(self):
+        d = RemoteDirectory('.')
+        d.me = 'local'
+        row = lambda name, hub, caps: dict(name=name, hub=hub, caps=caps, title='same')
+        a = row('d.0@A', 'A', ['get'])
+        rows = [a, a, row('d.0@B','B',['get']), row('d.0@local','local',['get']),
+                row('d.new@A','A',['get']), row('d.new-2@B','B',['get']),
+                row('notice@B','B',['put']), row('d.1@lost','lost',['get'])]
+        d.get = AsyncMock(side_effect=[['local','A','B'], {'rows':rows,'psig':'p'}, ['B'], {'same':1}, []])
+        async def names():
+            return [r['name'] for r in json.loads((await d.directory(None)).text)['rows']]
+        self.assertEqual(await names(), ['d.0@A','d.0@B'])
+        self.assertEqual(await names(), ['d.0@B'])
+        self.assertEqual(await names(), [])
+        self.assertEqual(d.get.await_count, 5)  # empty hub list skips remote inventory
+
+    async def test_history_never_uses_local_or_missing_peer(self):
+        d = RemoteDirectory('.')
+        d.names = {'d.0@A'}
+        d.get = AsyncMock(side_effect=[['B'], ['A'], {'off':2,'n':3,'content':'!'}])
+        req = SimpleNamespace(query={'name':'d.0'}, path='/remote-hub/step')
+        with self.assertRaises(web.HTTPNotFound): await d.history(req)
+        req.query.update(name='d.0@A', i='0', j='1', off='2')
+        with self.assertRaises(web.HTTPServiceUnavailable): await d.history(req)
+        self.assertEqual(json.loads((await d.history(req)).text)['content'], '!')
+        d.get.assert_awaited_with('d.0%40A/seg/0/1', off='2')

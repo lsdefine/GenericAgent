@@ -136,8 +136,123 @@ const NAV_ITEMS = [
   { key: "token", icon: "graph", textKey: "nav.token" }
 ];
 const apiVersion = 1;
-const pages = {};
-function Sidebar({ runtime, actions, state, t }) {
+// Read-only remote sessions. The directory never loads message or step bodies.
+const hubBase = 'http://127.0.0.1:14168/remote-hub/';
+async function hubGet(route, params, signal) {
+  const r = await fetch(hubBase + route + '?' + new URLSearchParams(params), {signal, cache:'no-store'});
+  if (!r.ok) throw Error('Hub unavailable');
+  return r.json();
+}
+function useVisiblePoll(runtime, tick, delay) {
+  runtime.useEffect(() => {
+    const ac = new AbortController(); let timer, busy = false;
+    async function poll() {
+      clearTimeout(timer);
+      if (busy || document.hidden || ac.signal.aborted) return;
+      busy = true;
+      try { await tick(ac.signal); } finally {
+        busy = false;
+        if (!ac.signal.aborted && !document.hidden) timer = setTimeout(poll, delay());
+      }
+    }
+    document.addEventListener('visibilitychange', poll); poll();
+    return () => { clearTimeout(timer); ac.abort(); document.removeEventListener('visibilitychange', poll); };
+  }, []);
+}
+function RemoteList({runtime, actions, state, search, lang}) {
+  const {h, useState} = runtime;
+  const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true);
+  useVisiblePoll(runtime, async signal => {
+    try { const d = await hubGet('sessions', {}, signal); if (!signal.aborted) setResult(d); }
+    catch { if (!signal.aborted) setResult({rows:[]}); }
+  }, () => 20000);
+  if (!result.rows.length) return null;
+  const rows = result.rows.filter(r => `${r.title} ${r.name}`.toLowerCase().includes(search.trim().toLowerCase()));
+  if (!rows.length) return null;
+  const groups = new Map();
+  for (const r of rows) { if (!groups.has(r.hub)) groups.set(r.hub, []); groups.get(r.hub).push(r); }
+  return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
+    (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('div',{className:'ga-remote-machine'},hub),peers.map(r=>h('button',{
+      key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
+      onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));
+}
+const cachePrefix='ga.remoteHub.v1:';
+function readSnapshot(key) {
+  try { const c=JSON.parse(localStorage.getItem(key)); if(Array.isArray(c?.tasks)&&c.bodies&&typeof c.sig==='string') return c; } catch {}
+  return {tasks:[],bodies:{},sig:''};
+}
+function saveSnapshot(key,c) {
+  try {
+    const limit=1500000, out={...c,bodies:{...c.bodies},at:Date.now()};
+    let raw=JSON.stringify(out);
+    for(const b of Object.keys(out.bodies)) { if(raw.length<=limit) break; delete out.bodies[b]; raw=JSON.stringify(out); }
+    if(raw.length>limit) { localStorage.removeItem(key); return; }
+    const older=Object.keys(localStorage).filter(k=>k.startsWith(cachePrefix)&&k!==key).map(k=>{const s=localStorage.getItem(k); return {k,size:s.length,at:JSON.parse(s).at||0};}).sort((a,b)=>a.at-b.at);
+    let size=raw.length+older.reduce((n,r)=>n+r.size,0);
+    while(older.length&&(older.length>=16 || size>2000000)){const r=older.shift();localStorage.removeItem(r.k);size-=r.size;}
+    localStorage.setItem(key,raw);
+  } catch { /* Disabled/full storage: page still has its in-memory snapshot. */ }
+}
+const stepKey=(i,j)=>`${i}/${j}`;
+function mergeTasks(c, r, since) {
+  const tasks=c.tasks.filter(t=>t.i<since).concat(r.tasks||[]).filter(t=>t.i<r.nt);
+  const bodies={}, old=new Map(c.tasks.map(t=>[t.i,t]));
+  for(const t of tasks) for(const s of t.steps||[]) {
+    const k=stepKey(t.i,s.j), b=c.bodies[k], prev=old.get(t.i);
+    if(b && prev?.input===t.input && b.title===s.title && b.n<=s.n) bodies[k]=b;
+  }
+  Object.assign(c,{tasks,bodies,sig:r.sig||'',run:r.run});
+}
+function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
+  const {h,useEffect,useState}=runtime, key=stepKey(task.i,step.j);
+  const [manual,setManual]=useState(null), [error,setError]=useState(false), [attempt,retry]=useState(0);
+  const open=manual??latest, b=c.bodies[key];
+  useEffect(()=>{
+    if(!open || (b && b.n===step.n)) return;
+    const ac=new AbortController(); let busy=false;
+    async function load(){
+      if(document.hidden||busy) return; busy=true;setError(false);
+      try {
+        const off=b?.n||0, r=await hubGet('step',{name,i:task.i,j:step.j,off},ac.signal);
+        if(ac.signal.aborted)return;
+        if(r.off!==off || r.n<off || typeof r.content!=='string') throw Error('invalid segment');
+        document.removeEventListener('visibilitychange',load);
+        c.bodies[key]={title:step.title,n:r.n,text:(b?.text||'')+r.content};persist();
+      } catch { if(!ac.signal.aborted)setError(true); } finally {busy=false;}
+    }
+    load();document.addEventListener('visibilitychange',load);
+    return ()=>{ac.abort();document.removeEventListener('visibilitychange',load);};
+  },[open,step.n,step.title,attempt]);
+  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, (open?'▾ ':'▸ ')+(step.title||`Step ${step.j+1}`)),
+    open && b && h('pre',null,b.text),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+}
+function RemoteThread({runtime,params,lang}) {
+  const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);
+  const [c]=useState(()=>readSnapshot(key)), [,render]=useState(0),[status,setStatus]=useState('loading');
+  const viewport=useRef(null),first=useRef(true);
+  function persist(){saveSnapshot(key,c);render(n=>n+1);}
+  useVisiblePoll(runtime,async signal=>{
+    try {
+      let since=c.tasks.at(-1)?.i||0;
+      let r=await hubGet('messages',{name:params.name,since,sig:c.sig},signal);
+      if(!r.same && since>0 && (r.nt<=since || r.tasks?.[0]?.i!==since || c.sig.split(':')[0].split('.').slice(0,since).join('.')!==String(r.sig).split(':')[0].split('.').slice(0,since).join('.'))) {
+        since=0;r=await hubGet('messages',{name:params.name,since},signal);
+      }
+      if(signal.aborted)return;
+      if(!r.same){if(!Array.isArray(r.tasks)||!Number.isInteger(r.nt))throw Error('Invalid index');mergeTasks(c,r,since);persist();}
+      c.run=r.run;setStatus('online');
+    } catch { if(!signal.aborted)setStatus('offline'); }
+  },()=>c.run?5000:20000);
+  runtime.useEffect(()=>{if(c.tasks.length&&first.current){first.current=false;const v=viewport.current;if(v)v.scrollTop=v.scrollHeight;}},[c.tasks.length]);
+  const last=c.tasks.at(-1), tail=last?.steps?.at(-1);
+  return h('section',{className:'ga-remote-thread'},h('header',null,h('strong',null,params.title||params.name),h('small',null,params.hub+' · '+(status==='offline'?(en?'Offline · cached history':'离线 · 已缓存历史'):(en?'Read only':'只读')))),
+    h('div',{className:'ga-remote-scroll',ref:viewport},!c.tasks.length&&h('p',null,status==='loading'?(en?'Loading…':'正在载入…'):status==='offline'?(en?'No cached history':'暂无已缓存历史'):(en?'No history':'暂无历史')),
+      c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en}))))));
+}
+function RemotePage(props){ return props.runtime.h(RemoteThread,{...props,key:JSON.stringify([props.params.scope,props.params.name])}); }
+
+const pages = {remoteHub:RemotePage};
+function Sidebar({ runtime, actions, state, t, lang }) {
   const { h, useState, Codicon, Input, IconSearchStroked } = runtime;
   const { activePage, sessions, activeSessionId, runningSessions } = state;
   const { navigate: setPage, newSession: handleNewSession, selectSession: handleSelectSession, openSettings } = actions;
@@ -202,7 +317,7 @@ function Sidebar({ runtime, actions, state, t }) {
       isWorking: runningSessions.has(s.id),
       onClick: () => handleSelectSession(s.id)
     }
-  ))))), h("div", { className: "ga-sidebar-footer" }, h(
+  )))), h(RemoteList,{runtime,actions,state,lang,search:searchQuery})), h("div", { className: "ga-sidebar-footer" }, h(
     "button",
     {
       type: "button",

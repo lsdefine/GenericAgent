@@ -470,3 +470,17 @@
   color: var(--semi-color-text-3);
 }
 
+
+/* Hub history uses the same rail rows, working dot, bubble color and thread width as local chat. */
+.ga-remote-list { margin-top: 8px; }
+.ga-remote-list .ga-section-header { margin-inline: 0; }
+.ga-remote-list button.ga-session-item { width:100%; border:0; font:inherit; text-align:start; color:inherit; }
+.ga-remote-machine,.ga-remote-thread small { color:var(--semi-color-text-2); font-size:12px; }
+.ga-remote-machine { padding:4px 10px; overflow-wrap:anywhere; }
+.ga-remote-thread { width:100%; height:100%; min-height:0; display:flex; flex-direction:column; color:var(--semi-color-text-0); }
+.ga-remote-thread header { display:flex; align-items:baseline; gap:12px; padding:12px 20px; border-bottom:1px solid var(--semi-color-border); flex-wrap:wrap; }
+.ga-remote-scroll { overflow:auto; flex:1; padding:16px; }
+.ga-remote-scroll article { max-width:var(--composer-width,780px); margin:0 auto 18px; }
+.ga-remote-prompt { width:fit-content; max-width:85%; margin:0 0 8px auto; padding:8px 12px; border-radius:12px; background:var(--ui-chat-bubble-background,var(--semi-color-fill-0)); white-space:pre-wrap; overflow-wrap:anywhere; }
+.ga-remote-step button { background:none; border:0; color:var(--semi-color-text-1); font:inherit; font-size:13px; padding:6px 2px; text-align:start; cursor:pointer; }
+.ga-remote-step pre { background:var(--semi-color-fill-0); padding:10px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; font-size:13px; }

@@ -35,3 +35,20 @@ class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.HTTPServiceUnavailable): await d.history(req)
         self.assertEqual(json.loads((await d.history(req)).text)['content'], '!')
         d.get.assert_awaited_with('d.0%40A/seg/0/1', off='2')
+    async def test_control_targets_capable_remote_and_sends_once(self):
+        d = RemoteDirectory('.')
+        name = 'd.0@A'
+        d.inventory = AsyncMock(return_value={name:{'caps':['put','abort']}})
+        d._request = AsyncMock(return_value={'ok':1})
+        body = {'name':name,'text':'test','ikey':'ik1','src':'host'}
+        req = SimpleNamespace(content_type='application/json', path='/remote-hub/put', json=AsyncMock(return_value=body))
+        self.assertEqual((await d.control(req)).status,200)
+        d._request.assert_awaited_once_with('POST','d.0%40A/put',json={'text':'test','ikey':'ik1'})
+        req.path = '/remote-hub/abort'
+        self.assertEqual((await d.control(req)).status,200)
+        d._request.assert_awaited_with('POST','d.0%40A/abort',json={})
+        d.inventory.return_value[name]['caps'] = ['get']
+        self.assertEqual((await d.control(req)).status,403)
+        d.inventory.return_value = {}
+        self.assertEqual((await d.control(req)).status,409)
+        self.assertEqual(d._request.await_count,2)

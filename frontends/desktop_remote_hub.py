@@ -1,4 +1,4 @@
-"""Read-only Desktop view of existing HubUnion links. Never starts/pairs a hub."""
+"""Desktop session view of existing HubUnion links. Never starts/pairs a hub."""
 import hashlib
 import os
 import socket
@@ -18,12 +18,15 @@ class RemoteDirectory:
         self.rows, self.psig = [], ''
 
     async def get(self, path, **params):
+        return await self._request("GET", path, params=params)
+
+    async def _request(self, method, path, **kwargs):
         # Same local credential contract as hub.call(); do not send the token through the renderer.
         token = os.getenv('GA_HUB_TOKEN') or (self.root / 'temp' / '.hub_token').read_text().strip()
         async with ClientSession(timeout=ClientTimeout(total=26), cookies={'ga_hub_t': token}) as client:
-            async with client.get(f'http://127.0.0.1:{self.port}/p2p/api/{path}', params=params,
+            async with client.request(method, f'http://127.0.0.1:{self.port}/p2p/api/{path}', **kwargs,
                                   allow_redirects=False) as res:
-                if res.status != 200:
+                if method == "GET" and res.status != 200:
                     raise ConnectionError('Hub unavailable')
                 return await res.json(content_type=None)
 
@@ -31,7 +34,7 @@ class RemoteDirectory:
         data = await self.get('hubs')
         return set(data) - {self.me} if isinstance(data, list) else set()
 
-    async def directory(self, request):
+    async def inventory(self):
         try:
             hubs = await self.online()
             if hubs:
@@ -46,8 +49,12 @@ class RemoteDirectory:
         for row in self.rows:
             name = row['name']; base, sep, hub = name.rpartition('@')
             if sep and base and hub == row.get('hub') and hub in hubs and 'get' in row.get('caps', []) and not (base == 'd.new' or base.startswith('d.new-')):
-                rows[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run')}
+                rows[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run', 'caps')}
         self.names = set(rows)
+        return rows
+
+    async def directory(self, request):
+        rows = await self.inventory()
         return web.json_response({'scope': self.scope, 'rows': list(rows.values())})
 
     async def history(self, request):
@@ -75,9 +82,39 @@ class RemoteDirectory:
             raise web.HTTPServiceUnavailable(text='Remote session unavailable') from None
         return web.json_response(data)
 
+    async def control(self, request):
+        op = request.path.rsplit('/', 1)[-1]
+        if request.content_type != 'application/json': raise web.HTTPUnsupportedMediaType()
+        try: body = await request.json()
+        except ValueError: raise web.HTTPBadRequest() from None
+        name = body.get('name') if isinstance(body, dict) else None
+        if not isinstance(name, str) or not name or any(c in name for c in '/\\?#%'):
+            raise web.HTTPBadRequest()
+        payload = {}
+        if op == 'put':
+            text, key = body.get('text'), body.get('ikey')
+            if not isinstance(text, str) or not text.strip() or len(text)>65536 or not isinstance(key,str) or not 1<=len(key)<=96:
+                raise web.HTTPBadRequest()
+            payload = {'text':text, 'ikey':key}
+        elif op != 'abort': raise web.HTTPNotFound()
+        row = (await self.inventory()).get(name)
+        if row is None: return web.json_response({'error':'offline'}, status=409)
+        if op not in row['caps']: return web.json_response({'error':'unsupported'}, status=403)
+        try:
+            reply = await self._request('POST', f'{quote(name, safe="")}/{op}', json=payload)
+        except Exception:
+            reply = None
+        if not isinstance(reply, dict) or (not reply.get('ok') and not reply.get('error')):
+            return web.json_response({'error':'delivery_unknown'}, status=502)
+        if reply.get('error'):
+            return web.json_response({'error':str(reply['error'])[:300]}, status=409)
+        return web.json_response({'ok':True})
+
 
 def install(app, root):
     view = RemoteDirectory(root)
     app.router.add_get('/remote-hub/sessions', view.directory)
     app.router.add_get('/remote-hub/messages', view.history)
     app.router.add_get('/remote-hub/step', view.history)
+    app.router.add_post('/remote-hub/put', view.control)
+    app.router.add_post('/remote-hub/abort', view.control)

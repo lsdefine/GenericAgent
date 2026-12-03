@@ -136,14 +136,14 @@ const NAV_ITEMS = [
   { key: "token", icon: "graph", textKey: "nav.token" }
 ];
 const apiVersion = 1;
-// Read-only remote sessions. The directory never loads message or step bodies.
+// Directory polling never loads message or step bodies. Controls target one selected peer.
 const hubBase = 'http://127.0.0.1:14168/remote-hub/';
 async function hubGet(route, params, signal) {
   const r = await fetch(hubBase + route + '?' + new URLSearchParams(params), {signal, cache:'no-store'});
   if (!r.ok) throw Error('Hub unavailable');
   return r.json();
 }
-function useVisiblePoll(runtime, tick, delay) {
+function useVisiblePoll(runtime, tick, delay, revision=0) {
   runtime.useEffect(() => {
     const ac = new AbortController(); let timer, busy = false;
     async function poll() {
@@ -157,11 +157,11 @@ function useVisiblePoll(runtime, tick, delay) {
     }
     document.addEventListener('visibilitychange', poll); poll();
     return () => { clearTimeout(timer); ac.abort(); document.removeEventListener('visibilitychange', poll); };
-  }, []);
+  }, [revision]);
 }
 function RemoteList({runtime, actions, state, search, lang}) {
   const {h, useState} = runtime;
-  const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true);
+  const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true), [folded,fold]=useState({});
   useVisiblePoll(runtime, async signal => {
     try { const d = await hubGet('sessions', {}, signal); if (!signal.aborted) setResult(d); }
     catch { if (!signal.aborted) setResult({rows:[]}); }
@@ -172,7 +172,7 @@ function RemoteList({runtime, actions, state, search, lang}) {
   const groups = new Map();
   for (const r of rows) { if (!groups.has(r.hub)) groups.set(r.hub, []); groups.get(r.hub).push(r); }
   return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
-    (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('div',{className:'ga-remote-machine'},hub),peers.map(r=>h('button',{
+    (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub],onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},h(runtime.Codicon,{name:folded[hub]?'chevron-right':'chevron-down',size:'0.75rem'}),h(runtime.Codicon,{name:'device-desktop',size:'0.875rem'}),h('span',{title:hub},hub)), (!folded[hub]||search) && peers.map(r=>h('button',{
       key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
       onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));
 }
@@ -223,13 +223,42 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
     load();document.addEventListener('visibilitychange',load);
     return ()=>{ac.abort();document.removeEventListener('visibilitychange',load);};
   },[open,step.n,step.title,attempt]);
-  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, (open?'▾ ':'▸ ')+(step.title||`Step ${step.j+1}`)),
+  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, h(runtime.Codicon,{name:open?'chevron-down':'chevron-right',size:'0.75rem'}),h('span',null,step.title||`Step ${step.j+1}`)),
     open && b && h('pre',null,b.text),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+}
+function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
+  const {h,useRef,useState,useEffect}=runtime, [draft,setDraft]=useState(''),[pending,setPending]=useState(false),[notice,setNotice]=useState('');
+  const lock=useRef(false),last=useRef(null),mounted=useRef(true);
+  useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+  const caps=params.caps||[], op=run?'abort':'put', online=status==='online',can=caps.includes(op);
+  const disabled=!online||!can||pending||(!run&&!draft.trim());
+  const label=run?(en?'Stop':'停止'):(en?'Send':'发送');
+  async function act(){
+    if(disabled||lock.current)return;
+    const body={name:params.name},text=draft.trim();
+    if(op==='put'){
+      if(last.current?.text!==text)last.current={text,key:'ik'+Date.now().toString(36)+Math.random().toString(36).slice(2)};
+      Object.assign(body,{text,ikey:last.current.key});
+    }
+    lock.current=true;setPending(true);setNotice('');
+    try {
+      const res=await fetch(hubBase+op,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+      const data=await res.json();if(!mounted.current)return;
+      if(!res.ok||!data.ok){if(!data.error||data.error==='delivery_unknown')throw Error();setNotice(String(data.error));}
+      else {if(op==='put'){setDraft('');last.current=null;}setNotice(op==='put'?(en?'Sent':'已发送'):(en?'Stop requested':'已请求停止'));}
+    } catch { if(mounted.current)setNotice(en?'Delivery unconfirmed. Check history before retrying.':'未确认送达，请先查看会话再决定是否重试。'); }
+    finally { lock.current=false;if(mounted.current){setPending(false);onRefresh();} }
+  }
+  const hint=!online?(en?'Not connected':'尚未连接'):!can?(en?'Action unavailable on this peer':'此会话不支持当前操作'):run?(en?'Task in progress':'远端任务运行中'):(en?'Message this session…':'给这个会话发消息…');
+  return h('footer',{className:'ga-remote-compose'},h('div',{'data-slot':'composer-surface'},h('div',{'data-slot':'composer-input-row'},
+    h('textarea',{'data-slot':'composer-rich-input',rows:2,'aria-label':en?'Remote message':'远端消息',placeholder:hint,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>setDraft(e.target.value),onKeyDown:e=>{
+      if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229&&!run){e.preventDefault();act();}
+    }}),h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'}))))),notice&&h('small',{role:'status'},notice));
 }
 function RemoteThread({runtime,params,lang}) {
   const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);
   const [c]=useState(()=>readSnapshot(key)), [,render]=useState(0),[status,setStatus]=useState('loading');
-  const viewport=useRef(null),first=useRef(true);
+  const viewport=useRef(null),first=useRef(true), [rev,refresh]=useState(0), [run,setRun]=useState(Boolean(params.run));
   function persist(){saveSnapshot(key,c);render(n=>n+1);}
   useVisiblePoll(runtime,async signal=>{
     try {
@@ -240,14 +269,15 @@ function RemoteThread({runtime,params,lang}) {
       }
       if(signal.aborted)return;
       if(!r.same){if(!Array.isArray(r.tasks)||!Number.isInteger(r.nt))throw Error('Invalid index');mergeTasks(c,r,since);persist();}
-      c.run=r.run;setStatus('online');
+      c.run=Boolean(r.run);setRun(c.run);setStatus('online');
     } catch { if(!signal.aborted)setStatus('offline'); }
-  },()=>c.run?5000:20000);
+  },()=>c.run?5000:20000,rev);
   runtime.useEffect(()=>{if(c.tasks.length&&first.current){first.current=false;const v=viewport.current;if(v)v.scrollTop=v.scrollHeight;}},[c.tasks.length]);
   const last=c.tasks.at(-1), tail=last?.steps?.at(-1);
-  return h('section',{className:'ga-remote-thread'},h('header',null,h('strong',null,params.title||params.name),h('small',null,params.hub+' · '+(status==='offline'?(en?'Offline · cached history':'离线 · 已缓存历史'):(en?'Read only':'只读')))),
+  return h('section',{className:'ga-remote-thread'},h('header',null,h('strong',null,params.title||params.name),h('small',null,params.hub+' · '+(status==='offline'?(en?'Offline · cached history':'离线 · 已缓存历史'):status==='loading'?(en?'Connecting…':'连接中…'):run?(en?'Running':'运行中'):(en?'Online':'在线')))),
     h('div',{className:'ga-remote-scroll',ref:viewport},!c.tasks.length&&h('p',null,status==='loading'?(en?'Loading…':'正在载入…'):status==='offline'?(en?'No cached history':'暂无已缓存历史'):(en?'No history':'暂无历史')),
-      c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en}))))));
+      c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en}))))),
+    h(RemoteComposer,{runtime,params,en,run,status,onRefresh:()=>refresh(n=>n+1)}));
 }
 function RemotePage(props){ return props.runtime.h(RemoteThread,{...props,key:JSON.stringify([props.params.scope,props.params.name])}); }
 

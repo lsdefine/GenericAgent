@@ -218,18 +218,31 @@ const stepSummaryToken=(src)=>{
 };
 // Only reinterpret recognized standalone tool wrappers, not examples in code spans or fences.
 const toolBodyToken=src=>{
-  const m=/^<(code_run|file_read|file_write|file_patch|web_scan|web_execute_js|tool_use|tool_call|tool_result)>([\s\S]*?)<\/\1>(?=[ \t]*(?:\n|$))/i.exec(src);
+  const m=/^<(code_run|file_read|file_write|file_patch|web_scan|web_execute_js|web_search|update_working_checkpoint|start_long_term_update|ask_user|all_urls|tool_use|tool_call|tool_result)>([\s\S]*?)<\/\1>(?=[ \t]*(?:\n|$))/i.exec(src);
   return m?{type:'toolBody',raw:m[0],lang:m[1],text:m[2]}:undefined;
 };
-function remoteCode(h,k,text,lang,en){
-  const lines=text.split('\n').length,pre=h('pre',{key:k},h('code',null,text));
-  if(lines<=10 && text.length<=1200)return pre;
-  const type=(lang||'').trim().split(/\s+/)[0]||(en?'Code':'代码');
-  const count=lines>1?(en?`${lines} lines`:`${lines} 行`):(en?'Long line':'长单行');
-  return h('details',{key:k,className:'ga-code-fold'},h('summary',null,type,' · ',count),pre);
+// Only treat fences as tool payloads after the exact transcript marker.
+function nativeToolToken(src){
+  const head=/^🛠️ Tool: `([^`\n]+)`[ \t]+📥 args:[ \t]*\n/.exec(src);
+  if(!head)return;
+  const fence=(body,delimiter)=>{
+    const nl=body.indexOf('\n');
+    if(nl<0 || !new RegExp('^'+delimiter+'(?:text)?[ \\t]*$').test(body.slice(0,nl)))return;
+    const rest=body.slice(nl+1),end=new RegExp('^'+delimiter+'[ \\t]*(?:\\n|$)','m').exec(rest);
+    return {text:end?rest.slice(0,end.index).replace(/\n$/,''):rest,n:end?nl+1+end.index+end[0].length:body.length};
+  };
+  const args=fence(src.slice(head[0].length),'````');if(!args)return;
+  let n=head[0].length+args.n;
+  const space=/^\n*/.exec(src.slice(n))[0],result=fence(src.slice(n+space.length),'`````');
+  if(result)n+=space.length+result.n;
+  return {type:'nativeTool',raw:src.slice(0,n),name:head[1],args:args.text,result:result?.text};
+}
+function toolFold(h,k,text,label,en){
+  const n=text.split('\n').length,count=en?`${n} ${n===1?'line':'lines'}`:`${n} 行`;
+  return h('details',{key:k,className:'ga-code-fold'},h('summary',null,label,' · ',count),h('pre',null,h('code',null,text)));
 }
 const stepMdOptions={gfm:true,extensions:{
-  block:[stepSummaryToken,toolBodyToken],inline:[stepSummaryToken]
+  block:[stepSummaryToken,toolBodyToken,nativeToolToken],startBlock:[s=>{const i=s.indexOf("\n🛠️ Tool: `");return i<0?undefined:i+1;}],inline:[stepSummaryToken]
 }};
 function remoteMarkdown(h,text,heading='',en=false) {
   // Match Desktop's large-message ceiling. No remote HTML or automatic media loads.
@@ -246,7 +259,9 @@ function remoteMarkdown(h,text,heading='',en=false) {
       case 'strong':case 'em':case 'del':return el(t.type,kids());
       case 'escape':case 'html':return t.text; case 'codespan':return el('code',t.text);
       case 'br':case 'hr':return el(t.type);
-      case 'toolBody':case 'code':return remoteCode(h,k,t.text,t.lang,en);
+      case 'toolBody':return toolFold(h,k,t.text,t.lang,en);
+      case 'nativeTool':return el('div',toolFold(h,'args',t.args,t.name+(en?' · Arguments':' · 参数'),en),t.result!==undefined&&toolFold(h,'result',t.result,t.name+(en?' · Output':' · 输出'),en));
+      case 'code':return el('pre',h('code',null,t.text));
       case 'list':return h(t.ordered?'ol':'ul',{key:k,start:t.ordered?t.start:undefined},t.items.map((x,j)=>h('li',{key:j},x.task?h('input',{type:'checkbox',disabled:true,checked:!!x.checked}):null,build(x.tokens))));
       case 'checkbox':return null; // the list item already displays the task marker
       case 'table':{const row=(cells,j,tag)=>h('tr',{key:j},cells.map((c,i)=>h(tag,{key:i,style:{textAlign:t.align[i]||undefined}},build(c.tokens))));

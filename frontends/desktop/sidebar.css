@@ -522,3 +522,10 @@
 .ga-step-markdown .ga-code-fold { max-width:100%; margin:.35rem 0; }
 .ga-code-fold > summary { cursor:pointer; width:fit-content; max-width:100%; color:var(--ui-text-secondary); font-size:.8125rem; }
 .ga-step-markdown .ga-code-fold pre,.ga-step-markdown .ga-md-plain { max-height:min(16rem,40vh); overflow:auto; box-sizing:border-box; max-width:100%; }
+
+.ga-step-markdown .ga-tool-payload { display:flex; flex-wrap:wrap; align-items:baseline; gap:.25rem 1rem; margin:.25rem 0; padding:.375rem .625rem; background:var(--ui-control-hover-background); border-radius:6px; max-height:min(16rem,40vh); overflow:auto; }
+.ga-step-markdown .ga-tool-payload,.ga-step-markdown .ga-code-fold pre { font-size:.75rem; line-height:1.45; }
+.ga-step-markdown .ga-tool-field { min-width:0; max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }
+.ga-step-markdown .ga-tool-multiline { flex-basis:100%; }
+.ga-step-markdown .ga-tool-label { color:var(--ui-text-secondary); }
+.ga-step-markdown .ga-tool-field code,.ga-step-markdown .ga-code-fold pre code { font-size:inherit; padding:0; background:none; }

@@ -262,8 +262,8 @@ function remoteMarkdown(h,text,heading='',en=false) {
       case 'br':case 'hr':return el(t.type);
       case 'toolBody':return toolFold(h,k,t.text,t.lang,en);
       case 'nativeTool':{
-        const part=(label,value)=>value!==undefined&&h('div',null,h('small',null,label),h('pre',null,h('code',null,value)));
-        return h('details',{key:k,className:'ga-code-fold'},h('summary',null,'🛠️ ',t.name),part(en?'Arguments':'参数',t.args),part(en?'Output':'输出',t.result));
+        const part=(label,value)=>value!==undefined&&h('span',{className:'ga-tool-field'+(value.includes('\n')?' ga-tool-multiline':'')},h('span',{className:'ga-tool-label'},label,': '),h('code',null,value));
+        return h('details',{key:k,className:'ga-code-fold'},h('summary',null,'🛠️ ',t.name),(t.args!==undefined||t.result!==undefined)&&h('div',{className:'ga-tool-payload'},part(en?'Arguments':'参数',t.args),part(en?'Output':'输出',t.result)));
       }
       case 'code':return el('pre',h('code',null,t.text));
       case 'list':return h(t.ordered?'ol':'ul',{key:k,start:t.ordered?t.start:undefined},t.items.map((x,j)=>h('li',{key:j},x.task?h('input',{type:'checkbox',disabled:true,checked:!!x.checked}):null,build(x.tokens))));

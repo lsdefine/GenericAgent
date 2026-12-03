@@ -490,7 +490,17 @@
 .ga-remote-step { border-inline-start:1px solid var(--ui-stroke-tertiary); padding-inline-start:10px; margin-block:2px; }
 .ga-remote-step button { display:flex; align-items:baseline; gap:6px; background:none; border:0; border-radius:5px; color:var(--ui-text-secondary); font:inherit; font-size:.8125rem; padding:4px 6px; text-align:start; cursor:pointer; overflow-wrap:anywhere; }
 .ga-remote-step button:hover { background:var(--ui-row-hover-background); color:var(--foreground); }
-.ga-remote-step pre { margin:4px 6px 12px 22px; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; font-size:.875rem; line-height:1.6; }
+.ga-step-markdown { margin:4px 6px 12px 22px; font-size:.875rem; line-height:1.6; overflow-wrap:anywhere; min-width:0; }
+.ga-step-markdown > :first-child { margin-top:0; }
+.ga-step-markdown > :last-child { margin-bottom:0; }
+.ga-step-markdown pre { padding:10px 12px; border-radius:6px; background:var(--ui-control-hover-background); white-space:pre; overflow-x:auto; }
+.ga-step-markdown .ga-md-plain { white-space:pre-wrap; }
+.ga-step-markdown :is(ul,ol) { padding-inline-start:1.65em; }
+.ga-step-markdown ul { list-style:disc; } .ga-step-markdown ol { list-style:decimal; }
+.ga-step-markdown blockquote { margin-inline:0; padding-inline-start:12px; border-inline-start:3px solid var(--ui-stroke-tertiary); }
+.ga-step-markdown [data-slot="md-table-wrap"] { overflow-x:auto; }
+.ga-step-markdown table { border-collapse:collapse; }
+.ga-step-markdown :is(th,td) { border:1px solid var(--ui-stroke-tertiary); padding:4px 8px; }
 .ga-remote-compose { width:min(var(--composer-width,48.75rem),calc(100% - 2rem)); margin:0 auto 1rem; }
 .ga-remote-compose textarea { min-width:0; resize:vertical; }
 .ga-remote-compose small { display:block; margin:4px 6px 0; }

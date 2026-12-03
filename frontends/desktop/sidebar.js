@@ -159,6 +159,14 @@ function useVisiblePoll(runtime, tick, delay, revision=0) {
     return () => { clearTimeout(timer); ac.abort(); document.removeEventListener('visibilitychange', poll); };
   }, [revision]);
 }
+// Decorative geometry, independent of the shell's limited Codicon name map.
+function remoteIcon(h, kind) {
+  const size = kind === 'monitor' ? 14 : 12;
+  const path = kind === 'monitor' ? 'M2 2.5h12v8.5H2z M8 11v2.5 M5 13.5h6' :
+    kind === 'down' ? 'M3.5 6l4.5 4.5L12.5 6' : 'M6 3.5L10.5 8 6 12.5';
+  return h('svg',{width:size,height:size,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeWidth:1.5,
+    strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,focusable:false,style:{flexShrink:0}}, h('path',{d:path}));
+}
 function RemoteList({runtime, actions, state, search, lang}) {
   const {h, useState} = runtime;
   const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true), [folded,fold]=useState({});
@@ -172,7 +180,7 @@ function RemoteList({runtime, actions, state, search, lang}) {
   const groups = new Map();
   for (const r of rows) { if (!groups.has(r.hub)) groups.set(r.hub, []); groups.get(r.hub).push(r); }
   return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
-    (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub],onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},h(runtime.Codicon,{name:folded[hub]?'chevron-right':'chevron-down',size:'0.75rem'}),h(runtime.Codicon,{name:'device-desktop',size:'0.875rem'}),h('span',{title:hub},hub)), (!folded[hub]||search) && peers.map(r=>h('button',{
+    (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub]||!!search,onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},remoteIcon(h,folded[hub]&&!search?'right':'down'),remoteIcon(h,'monitor'),h('span',{title:hub},hub)), (!folded[hub]||search) && peers.map(r=>h('button',{
       key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
       onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));
 }
@@ -223,7 +231,7 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
     load();document.addEventListener('visibilitychange',load);
     return ()=>{ac.abort();document.removeEventListener('visibilitychange',load);};
   },[open,step.n,step.title,attempt]);
-  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, h(runtime.Codicon,{name:open?'chevron-down':'chevron-right',size:'0.75rem'}),h('span',null,step.title||`Step ${step.j+1}`)),
+  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, remoteIcon(h,open?'down':'right'),h('span',null,step.title||`Step ${step.j+1}`)),
     open && b && h('pre',null,b.text),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
 function RemoteComposer({runtime,params,en,run,status,onRefresh}) {

@@ -264,6 +264,36 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
   return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, remoteIcon(h,open?'down':'right'),h('span',null,step.title||`Step ${step.j+1}`)),
     open && b && h(RemoteMarkdown,{runtime,text:b.text}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
+// Share Desktop's model-* style slots, not its local chat/settings stores.
+function RemoteModels({runtime,params,en,online,run}) {
+  const {h,useState,useRef,useEffect}=runtime, [open,show]=useState(false),[models,setModels]=useState(null),[q,search]=useState(''),[busy,pending]=useState(false),[err,fail]=useState(''),[compact,shrink]=useState(false);
+  const root=useRef(null), lock=useRef(false),mounted=useRef(false);
+  useEffect(()=>{mounted.current=true;const bar=root.current.parentElement,ro=new ResizeObserver(entries=>shrink(entries[0].contentRect.width<320));ro.observe(bar);return ()=>{mounted.current=false;ro.disconnect();};},[]);
+  useEffect(()=>{if(!online)show(false);},[online]);
+  useEffect(()=>{
+    if(!open)return;
+    const ac=new AbortController();setModels(null);fail('');search('');
+    hubGet('llms',{name:params.name},ac.signal).then(r=>{if(!ac.signal.aborted)setModels(r);}).catch(()=>{if(!ac.signal.aborted)fail(en?'Model list unavailable':'暂时无法获取模型列表');});
+    const outside=e=>{if(!root.current?.contains(e.target))show(false);},esc=e=>{if(e.key==='Escape')show(false);};
+    document.addEventListener('mousedown',outside);document.addEventListener('keydown',esc);
+    return ()=>{ac.abort();document.removeEventListener('mousedown',outside);document.removeEventListener('keydown',esc);};
+  },[open,params.name]);
+  async function select(no){
+    if(lock.current||run||!online||!models)return;
+    if(no===models.cur){show(false);return;}
+    lock.current=true;pending(true);fail('');
+    try{
+      const r=await fetch(hubBase+'llm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:params.name,no})});const d=await r.json();
+      if(!r.ok||!d.ok||d.cur!==no)throw Error(d.error==='busy'?'busy':'unknown');
+      if(mounted.current){setModels({...models,cur:d.cur});show(false);}
+    }catch(e){if(mounted.current)fail(e.message==='busy'?(en?'Session is running':'远端会话正在运行，不能切换模型'):(en?'Switch unconfirmed. Reopen to check.':'未确认切换，请重新打开菜单核对。'));}
+    finally{lock.current=false;if(mounted.current)pending(false);}
+  }
+  const label=models?.items[models.cur]||params.llm||(en?'Model':'模型'), slot=(name,props={})=>({'data-slot':name,...props});
+  const rows=models?.items.map((name,no)=>({name,no})).filter(x=>x.name.toLowerCase().includes(q.trim().toLowerCase()));
+  return h('div',slot('model-selector',{ref:root}),h('button',slot('model-chip',{type:'button',disabled:!online||busy,title:label,'aria-label':label,'aria-expanded':open,'data-open':open?'':undefined,onClick:()=>show(!open)}),!compact&&h('span',slot('model-chip-label'),label),h('span',slot('model-chip-caret',{'data-open':open?'':undefined}),h('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':true},h('path',{d:'M2.5 3.5L5 6.5l2.5-3',stroke:'currentColor',fill:'none'})))),
+    open&&h('div',slot('model-menu'),h('div',slot('model-menu-search'),h('input',slot('model-menu-search-input',{autoFocus:true,'aria-label':en?'Search models':'搜索模型',placeholder:en?'Search models':'搜索模型',value:q,onChange:e=>search(e.target.value)}))),h('div',slot('model-menu-body'),rows?.map(({name,no})=>h('button',slot('model-menu-item',{key:no,type:'button',disabled:busy||run||!online,'data-active':no===models.cur?'':undefined,onClick:()=>select(no)}),no===models.cur&&h('span',slot('model-check'),'✓'),h('span',slot('model-menu-name'),name))),(!rows?.length||err||run)&&h('div',slot('model-menu-empty',{role:'status'}),err||(run?(en?'Session is running':'运行中，不能切换模型'):models?(en?'No matches':'没有匹配的模型'):(en?'Loading…':'加载中…'))))));
+}
 function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
   const {h,useRef,useState,useEffect}=runtime, [draft,setDraft]=useState(''),[pending,setPending]=useState(false),[notice,setNotice]=useState('');
   const lock=useRef(false),last=useRef(null),mounted=useRef(true);
@@ -291,7 +321,7 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
   return h('footer',{className:'ga-remote-compose'},h('div',{'data-slot':'composer-surface'},h('div',{'data-slot':'composer-input-row'},
     h('textarea',{'data-slot':'composer-rich-input',rows:2,'aria-label':en?'Remote message':'远端消息',placeholder:hint,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>setDraft(e.target.value),onKeyDown:e=>{
       if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229&&!run){e.preventDefault();act();}
-    }}),h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'}))))),notice&&h('small',{role:'status'},notice));
+    }}),h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'})))),caps.includes('llm')&&h('div',{'data-slot':'composer-toolbar'},h(RemoteModels,{runtime,params,en,online,run}))),notice&&h('small',{role:'status'},notice));
 }
 function RemoteThread({runtime,params,lang}) {
   const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);

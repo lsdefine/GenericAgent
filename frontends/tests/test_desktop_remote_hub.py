@@ -52,3 +52,25 @@ class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
         d.inventory.return_value = {}
         self.assertEqual((await d.control(req)).status,409)
         self.assertEqual(d._request.await_count,2)
+    async def test_model_list_and_switch_are_remote_scoped(self):
+        d = RemoteDirectory('.')
+        n = 'd.0@B'
+        d.inventory = AsyncMock(return_value={n:{'caps':['llm'], 'run':False}})
+        d.get = AsyncMock(return_value={'items':['A','B'], 'cur':0})
+        self.assertEqual(json.loads((await d.models(SimpleNamespace(query={'name':n}))).text)['cur'], 0)
+        d.get.assert_awaited_once_with('d.0%40B/llms')
+        body={'name':n,'no':1}; req=SimpleNamespace(path='/remote-hub/llm',content_type='application/json',json=AsyncMock(return_value=body))
+        d._request=AsyncMock(return_value={'ok':1,'cur':1})
+        self.assertEqual(json.loads((await d.control(req)).text), {'ok':True,'cur':1})
+        d._request.assert_awaited_once_with('POST','d.0%40B/llm',json={'no':1})
+        d._request.return_value={'ok':1, 'cur':0}
+        self.assertEqual((await d.control(req)).status,502)
+        d.inventory.return_value[n]['run']=True
+        self.assertEqual((await d.control(req)).status,409)
+        d.inventory.return_value[n]['caps']=[]
+        self.assertEqual((await d.control(req)).status,403)
+        body['name']='d.0@A'
+        self.assertEqual((await d.control(req)).status,409)
+        body['no']=True
+        with self.assertRaises(web.HTTPBadRequest): await d.control(req)
+        self.assertEqual(d._request.await_count,2)

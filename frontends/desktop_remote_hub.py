@@ -49,7 +49,7 @@ class RemoteDirectory:
         for row in self.rows:
             name = row['name']; base, sep, hub = name.rpartition('@')
             if sep and base and hub == row.get('hub') and hub in hubs and 'get' in row.get('caps', []) and not (base == 'd.new' or base.startswith('d.new-')):
-                rows[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run', 'caps')}
+                rows[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run', 'caps', 'llm')}
         self.names = set(rows)
         return rows
 
@@ -82,6 +82,21 @@ class RemoteDirectory:
             raise web.HTTPServiceUnavailable(text='Remote session unavailable') from None
         return web.json_response(data)
 
+    async def models(self, request):
+        name = request.query.get('name', '')
+        if not name or any(c in name for c in '/\\?#%'): raise web.HTTPBadRequest()
+        row = (await self.inventory()).get(name)
+        if row is None: raise web.HTTPNotFound()
+        if 'llm' not in row['caps']: raise web.HTTPForbidden()
+        try:
+            reply = await self.get(f'{quote(name, safe="")}/llms')
+            items, cur = reply['items'], reply['cur']
+            if not isinstance(items, list) or not all(isinstance(i, str) for i in items) or type(cur) is not int:
+                raise ValueError()
+        except Exception:
+            raise web.HTTPServiceUnavailable(text='Remote models unavailable') from None
+        return web.json_response({'items':items, 'cur':cur})
+
     async def control(self, request):
         op = request.path.rsplit('/', 1)[-1]
         if request.content_type != 'application/json': raise web.HTTPUnsupportedMediaType()
@@ -96,10 +111,15 @@ class RemoteDirectory:
             if not isinstance(text, str) or not text.strip() or len(text)>65536 or not isinstance(key,str) or not 1<=len(key)<=96:
                 raise web.HTTPBadRequest()
             payload = {'text':text, 'ikey':key}
+        elif op == 'llm':
+            no = body.get('no')
+            if type(no) is not int or no < 0: raise web.HTTPBadRequest()
+            payload = {'no':no}
         elif op != 'abort': raise web.HTTPNotFound()
         row = (await self.inventory()).get(name)
         if row is None: return web.json_response({'error':'offline'}, status=409)
         if op not in row['caps']: return web.json_response({'error':'unsupported'}, status=403)
+        if op == 'llm' and row.get('run'): return web.json_response({'error':'busy'}, status=409)
         try:
             reply = await self._request('POST', f'{quote(name, safe="")}/{op}', json=payload)
         except Exception:
@@ -108,6 +128,10 @@ class RemoteDirectory:
             return web.json_response({'error':'delivery_unknown'}, status=502)
         if reply.get('error'):
             return web.json_response({'error':str(reply['error'])[:300]}, status=409)
+        if op == 'llm':
+            if type(reply.get('cur')) is not int or reply['cur'] != payload['no']:
+                return web.json_response({'error':'delivery_unknown'}, status=502)
+            return web.json_response({'ok':True, 'cur':reply['cur']})
         return web.json_response({'ok':True})
 
 
@@ -118,3 +142,5 @@ def install(app, root):
     app.router.add_get('/remote-hub/step', view.history)
     app.router.add_post('/remote-hub/put', view.control)
     app.router.add_post('/remote-hub/abort', view.control)
+    app.router.add_get('/remote-hub/llms', view.models)
+    app.router.add_post('/remote-hub/llm', view.control)

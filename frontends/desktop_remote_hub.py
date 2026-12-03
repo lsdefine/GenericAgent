@@ -1,11 +1,19 @@
 """Desktop session view of existing HubUnion links. Never starts/pairs a hub."""
 import hashlib
+import logging
 import os
 import socket
 from pathlib import Path
 from urllib.parse import quote
 
 from aiohttp import ClientSession, ClientTimeout, web
+
+
+log = logging.getLogger(__name__)
+
+
+def valid_peer_name(name):
+    return isinstance(name, str) and bool(name) and not any(c in name for c in '/\\?#%')
 
 
 class RemoteDirectory:
@@ -60,7 +68,7 @@ class RemoteDirectory:
     async def history(self, request):
         q = request.query
         name = q.get('name', '')
-        if name not in self.names or any(c in name for c in '/\\?#%'):
+        if not valid_peer_name(name) or name not in self.names:
             raise web.HTTPNotFound()
         def number(key):
             value = q.get(key, '0')
@@ -84,17 +92,20 @@ class RemoteDirectory:
 
     async def models(self, request):
         name = request.query.get('name', '')
-        if not name or any(c in name for c in '/\\?#%'): raise web.HTTPBadRequest()
+        if not valid_peer_name(name): raise web.HTTPBadRequest()
         row = (await self.inventory()).get(name)
         if row is None: raise web.HTTPNotFound()
         if 'llm' not in row['caps']: raise web.HTTPForbidden()
         try:
             reply = await self.get(f'{quote(name, safe="")}/llms')
-            items, cur = reply['items'], reply['cur']
-            if not isinstance(items, list) or not all(isinstance(i, str) for i in items) or type(cur) is not int:
-                raise ValueError()
-        except Exception:
+        except Exception as exc:
+            log.debug("Hub model lookup failed: %s", type(exc).__name__)
             raise web.HTTPServiceUnavailable(text='Remote models unavailable') from None
+        items = reply.get('items') if isinstance(reply, dict) else None
+        cur = reply.get('cur') if isinstance(reply, dict) else None
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items) or type(cur) is not int:
+            log.warning("Hub model lookup returned an invalid model list or index")
+            raise web.HTTPServiceUnavailable(text='Remote models unavailable')
         return web.json_response({'items':items, 'cur':cur})
 
     async def control(self, request):
@@ -103,7 +114,7 @@ class RemoteDirectory:
         try: body = await request.json()
         except ValueError: raise web.HTTPBadRequest() from None
         name = body.get('name') if isinstance(body, dict) else None
-        if not isinstance(name, str) or not name or any(c in name for c in '/\\?#%'):
+        if not valid_peer_name(name):
             raise web.HTTPBadRequest()
         payload = {}
         if op == 'put':

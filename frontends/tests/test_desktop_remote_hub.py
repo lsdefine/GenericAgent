@@ -74,3 +74,16 @@ class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
         body['no']=True
         with self.assertRaises(web.HTTPBadRequest): await d.control(req)
         self.assertEqual(d._request.await_count,2)
+
+    async def test_model_failures_share_response_not_diagnostic(self):
+        d = RemoteDirectory('.')
+        req = SimpleNamespace(query={'name': 'd.0@B'})
+        d.inventory = AsyncMock(return_value={'d.0@B': {'caps': ['llm']}})
+        for upstream, diagnostic in [(AsyncMock(side_effect=TimeoutError), 'TimeoutError'),
+                                     (AsyncMock(return_value={}), 'invalid model list')]:
+            d.get = upstream
+            with self.assertLogs('frontends.desktop_remote_hub', level='DEBUG') as logs:
+                with self.assertRaises(web.HTTPServiceUnavailable) as error:
+                    await d.models(req)
+            self.assertEqual(error.exception.text, 'Remote models unavailable')
+            self.assertIn(diagnostic, logs.output[0])

@@ -143,6 +143,13 @@ async function hubGet(route, params, signal) {
   if (!r.ok) throw Error('Hub unavailable');
   return r.json();
 }
+async function hubPost(route, body) {
+  const response = await fetch(hubBase + route, {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
+  });
+  const reply = await response.json();
+  return response.ok && reply?.ok ? reply : {error:reply?.error || 'delivery_unknown'};
+}
 function useVisiblePoll(runtime, tick, delay, revision=0) {
   runtime.useEffect(() => {
     const ac = new AbortController(); let timer, busy = false;
@@ -212,6 +219,7 @@ function mergeTasks(c, r, since) {
   Object.assign(c,{tasks,bodies,sig:r.sig||'',run:r.run});
 }
 // Recognize the step protocol as Markdown tokens, never as executable HTML.
+const sameSummary=(text,heading)=>text.trim()===heading;
 const stepSummaryToken=(src)=>{
   const m=/^<summary>([\s\S]*?)(?:<\/summary>|$)/i.exec(src);
   return m?{type:'stepSummary',raw:m[0],text:m[1]}:undefined;
@@ -252,7 +260,7 @@ function remoteMarkdown(h,text,heading='',en=false) {
   const build=ts=>ts.map((t,k)=>{
     const el=(tag,...children)=>h(tag,{key:k},...children), kids=()=>t.tokens?build(t.tokens):t.text;
     switch(t.type){
-      case 'stepSummary':return t.text.trim()===heading && /<\/summary>$/i.test(t.raw.trimEnd())?null:h('strong',{key:k,className:'ga-step-summary'},t.text);
+      case 'stepSummary':return sameSummary(t.text,heading) && /<\/summary>$/i.test(t.raw.trimEnd())?null:h('strong',{key:k,className:'ga-step-summary'},t.text);
       case 'space':return null;
       case 'paragraph':return el('p',kids()); case 'heading':return el('h'+t.depth,kids());
       case 'text':return t.tokens?el('span',kids()):t.text;
@@ -284,22 +292,24 @@ function RemoteMarkdown({runtime,text,heading,en}) {
 }
 // Peel off the leading protocol envelope only; literal tags in Markdown stay intact.
 function stepPresentation(raw, title, index, en) {
-  let body=raw||'', turn=null, summary='';
   const marker=/^(?:[ \t]*\r?\n)*[ \t]{0,3}(?:\*\*)?LLM Running \(Turn (\d+)\) \.\.\.(?:\*\*)?[ \t]*(?:\r?\n|$)/i;
-  const m=marker.exec(body);
-  if(m){turn=m[1];body=body.slice(m[0].length);}
-  const envelope=/^(?:[ \t]*\r?\n)*[ \t]{0,3}<summary>([\s\S]*?)<\/summary>[ \t]*(?:\r?\n)?/i.exec(body);
-  if(envelope){summary=envelope[1].trim();body=body.slice(envelope[0].length);}
-  else if(/^<summary>/i.test(body.trimStart())){summary=body.trimStart().slice(9).replace(/<[^>]*$/, '').trim();body='';}
+  const turn=marker.exec(raw||''), displayBody=(raw||'').slice(turn?.[0].length||0);
+  const start=displayBody.replace(/^(?:[ \t]*\r?\n)*[ \t]{0,3}/,'');
+  const token=stepSummaryToken(start), complete=token && /<\/summary>$/i.test(token.raw);
+  const partial=!complete && /^<summary>/i.test(displayBody.trimStart());
+  const summary=complete ? token.text.trim() : partial ? displayBody.trimStart().slice(9).replace(/<[^>]*$/,'').trim() : '';
   const indexed=String(title||'').trim();
   const generic=!indexed||/^step \d+$/i.test(indexed)||marker.test(indexed)||/^<\/?summary>/i.test(indexed);
   const heading=(!generic&&indexed)||summary||(en?`Step ${index+1}`:`步骤 ${index+1}`);
-  const displayBody=m?raw.slice(m[0].length):(raw||'');
-  return {turn,body:summary && summary!==heading?displayBody:body,displayBody,heading};
+  const rest=complete ? start.slice(token.raw.length) : partial ? '' : displayBody;
+  const hasDetails=Boolean(rest.trim() || (summary && !sameSummary(summary,heading)));
+  return {turn:turn?.[1]||null,displayBody,heading,hasDetails};
 }
 function RemoteStep({runtime, name, task, step, latest, c, persist, en, reading}) {
   const {h,useEffect,useState}=runtime, key=stepKey(task.i,step.j);
-  const [manual,setManual]=useState(()=>reading.open.get(JSON.stringify([key,task.input,step.title]))??null), [error,setError]=useState(false), [attempt,retry]=useState(0);
+  const readingKey=JSON.stringify([key,task.input,step.title]);
+  const [manual,setManual]=useState(()=>reading.open.get(readingKey)??null);
+  const [error,setError]=useState(false), [attempt,retry]=useState(0);
   const open=manual??latest, b=c.bodies[key];
   useEffect(()=>{
     if(!open || (b && b.n===step.n)) return;
@@ -317,11 +327,17 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en, reading}
     load();document.addEventListener('visibilitychange',load);
     return ()=>{ac.abort();document.removeEventListener('visibilitychange',load);};
   },[open,step.n,step.title,attempt]);
-  const view=stepPresentation(b?.text,step.title,step.j,en), hasDetails=Boolean(view.body.trim());
+  const {heading,turn,hasDetails,displayBody}=stepPresentation(b?.text,step.title,step.j,en);
   const previewOnly=b&&b.n===step.n&&!hasDetails&&!error;
-  const text=h('span',{className:'ga-step-heading'},view.heading), meta=view.turn&&h('small',{className:'ga-step-turn'},en?`Turn ${view.turn}`:`第 ${view.turn} 轮`);
-  return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>{reading.open.set(JSON.stringify([key,task.input,step.title]),!open);setManual(!open);}},remoteIcon(h,open?'down':'right'),text,meta),
-    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody,heading:view.heading,en}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+  const text=h('span',{className:'ga-step-heading'},heading);
+  const meta=turn&&h('small',{className:'ga-step-turn'},en?`Turn ${turn}`:`第 ${turn} 轮`);
+  function toggle(){reading.open.set(readingKey,!open);setManual(!open);}
+  const header=previewOnly ? h('div',{className:'ga-step-static'},text,meta) :
+    h('button',{type:'button','aria-expanded':open,onClick:toggle},remoteIcon(h,open?'down':'right'),text,meta);
+  return h('div',{className:'ga-remote-step'},header,
+    open&&hasDetails&&h(RemoteMarkdown,{runtime,text:displayBody,heading,en}),
+    open&&error&&h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),
+    open&&!b&&!error&&h('small',null,en?'Loading…':'正在载入…'));
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
 function RemoteModels({runtime,params,en,online,run}) {
@@ -348,16 +364,32 @@ function RemoteModels({runtime,params,en,online,run}) {
     if(no===models.cur){show(false);return;}
     lock.current=true;pending(true);fail('');
     try{
-      const r=await fetch(hubBase+'llm',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:params.name,no})});const d=await r.json();
-      if(!r.ok||!d.ok||d.cur!==no)throw Error(d.error==='busy'?'busy':'unknown');
+      const d=await hubPost('llm',{name:params.name,no});
+      if(!d.ok||d.cur!==no)throw Error(d.error==='busy'?'busy':'unknown');
       if(mounted.current){setModels({...models,cur:d.cur});show(false);}
     }catch(e){if(mounted.current)fail(e.message==='busy'?(en?'Session is running':'远端会话正在运行，不能切换模型'):(en?'Switch unconfirmed. Reopen to check.':'未确认切换，请重新打开菜单核对。'));}
     finally{lock.current=false;if(mounted.current)pending(false);}
   }
   const label=models?.items[models.cur]||reported||(err||!online?(en?'Model unknown':'模型未知'):(en?'Reading model…':'读取模型…')), slot=(name,props={})=>({'data-slot':name,...props});
   const rows=models?.items.map((name,no)=>({name,no})).filter(x=>x.name.toLowerCase().includes(q.trim().toLowerCase()));
-  return h('div',slot('model-selector',{ref:root}),h('button',slot('model-chip',{type:'button',disabled:!online||busy,title:label,'aria-label':label,'aria-expanded':open,'data-open':open?'':undefined,onClick:()=>show(!open)}),h('span',slot('model-chip-label'),label),h('span',slot('model-chip-caret',{'data-open':open?'':undefined}),h('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':true},h('path',{d:'M2.5 3.5L5 6.5l2.5-3',stroke:'currentColor',fill:'none'})))),
-    open&&h('div',slot('model-menu'),h('div',slot('model-menu-search'),h('input',slot('model-menu-search-input',{autoFocus:true,'aria-label':en?'Search models':'搜索模型',placeholder:en?'Search models':'搜索模型',value:q,onChange:e=>search(e.target.value)}))),h('div',slot('model-menu-body'),rows?.map(({name,no})=>h('button',slot('model-menu-item',{key:no,type:'button',disabled:busy||run||!online,'data-active':no===models.cur?'':undefined,onClick:()=>select(no)}),no===models.cur&&h('span',slot('model-check'),'✓'),h('span',slot('model-menu-name'),name))),(!rows?.length||err||run)&&h('div',slot('model-menu-empty',{role:'status'}),err||(run?(en?'Session is running':'运行中，不能切换模型'):models?(en?'No matches':'没有匹配的模型'):(en?'Loading…':'加载中…'))))));
+  const caret=h('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':true},
+    h('path',{d:'M2.5 3.5L5 6.5l2.5-3',stroke:'currentColor',fill:'none'}));
+  const chip=h('button',slot('model-chip',{
+    type:'button',disabled:!online||busy,title:label,'aria-label':label,'aria-expanded':open,
+    'data-open':open?'':undefined,onClick:()=>show(!open)
+  }),h('span',slot('model-chip-label'),label),h('span',slot('model-chip-caret',{'data-open':open?'':undefined}),caret));
+  const option=({name,no})=>h('button',slot('model-menu-item',{
+    key:no,type:'button',disabled:busy||run||!online,'data-active':no===models.cur?'':undefined,onClick:()=>select(no)
+  }),no===models.cur&&h('span',slot('model-check'),'✓'),h('span',slot('model-menu-name'),name));
+  const searchLabel=en?'Search models':'搜索模型';
+  const message=err||(run?(en?'Session is running':'运行中，不能切换模型'):
+    !rows?.length?(models?(en?'No matches':'没有匹配的模型'):(en?'Loading…':'加载中…')):'');
+  const menu=open&&h('div',slot('model-menu'),
+    h('div',slot('model-menu-search'),h('input',slot('model-menu-search-input',{
+      autoFocus:true,'aria-label':searchLabel,placeholder:searchLabel,value:q,onChange:e=>search(e.target.value)
+    }))),
+    h('div',slot('model-menu-body'),rows?.map(option),message&&h('div',slot('model-menu-empty',{role:'status'}),message)));
+  return h('div',slot('model-selector',{ref:root}),chip,menu);
 }
 function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
   const {h,useRef,useState,useEffect}=runtime, [draft,setDraft]=useState(''),[pending,setPending]=useState(false),[notice,setNotice]=useState('');
@@ -376,9 +408,9 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
     }
     lock.current=true;setPending(true);setNotice('');
     try {
-      const res=await fetch(hubBase+op,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      const data=await res.json();if(!mounted.current)return;
-      if(!res.ok||!data.ok){if(!data.error||data.error==='delivery_unknown')throw Error();setNotice(String(data.error));}
+      const data=await hubPost(op,body);
+      if(!mounted.current)return;
+      if(!data.ok){if(data.error==='delivery_unknown')throw Error();setNotice(String(data.error));}
       else if(op==='put'){setDraft('');last.current=null;}
     } catch { if(mounted.current)setNotice(en?'Delivery unconfirmed. Check history before retrying.':'未确认送达，请先查看会话再决定是否重试。'); }
     finally { lock.current=false;if(mounted.current){setPending(false);onRefresh();} }

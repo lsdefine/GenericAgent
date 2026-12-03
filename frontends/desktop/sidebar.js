@@ -378,7 +378,7 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
       const res=await fetch(hubBase+op,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
       const data=await res.json();if(!mounted.current)return;
       if(!res.ok||!data.ok){if(!data.error||data.error==='delivery_unknown')throw Error();setNotice(String(data.error));}
-      else {if(op==='put'){setDraft('');last.current=null;}setNotice(op==='put'?(en?'Sent':'已发送'):(en?'Stop requested':'已请求停止'));}
+      else if(op==='put'){setDraft('');last.current=null;}
     } catch { if(mounted.current)setNotice(en?'Delivery unconfirmed. Check history before retrying.':'未确认送达，请先查看会话再决定是否重试。'); }
     finally { lock.current=false;if(mounted.current){setPending(false);onRefresh();} }
   }

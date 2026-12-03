@@ -216,10 +216,22 @@ const stepSummaryToken=(src)=>{
   const m=/^<summary>([\s\S]*?)(?:<\/summary>|$)/i.exec(src);
   return m?{type:'stepSummary',raw:m[0],text:m[1]}:undefined;
 };
+// Only reinterpret recognized standalone tool wrappers, not examples in code spans or fences.
+const toolBodyToken=src=>{
+  const m=/^<(code_run|file_read|file_write|file_patch|web_scan|web_execute_js|tool_use|tool_call|tool_result)>([\s\S]*?)<\/\1>(?=[ \t]*(?:\n|$))/i.exec(src);
+  return m?{type:'toolBody',raw:m[0],lang:m[1],text:m[2]}:undefined;
+};
+function remoteCode(h,k,text,lang,en){
+  const lines=text.split('\n').length,pre=h('pre',{key:k},h('code',null,text));
+  if(lines<=10 && text.length<=1200)return pre;
+  const type=(lang||'').trim().split(/\s+/)[0]||(en?'Code':'代码');
+  const count=lines>1?(en?`${lines} lines`:`${lines} 行`):(en?'Long line':'长单行');
+  return h('details',{key:k,className:'ga-code-fold'},h('summary',null,type,' · ',count),pre);
+}
 const stepMdOptions={gfm:true,extensions:{
-  block:[stepSummaryToken],inline:[stepSummaryToken]
+  block:[stepSummaryToken,toolBodyToken],inline:[stepSummaryToken]
 }};
-function remoteMarkdown(h,text,heading='') {
+function remoteMarkdown(h,text,heading='',en=false) {
   // Match Desktop's large-message ceiling. No remote HTML or automatic media loads.
   const fallback=()=>h('pre',{className:'ga-md-plain'},text);
   if(text.length>150000) return fallback();
@@ -234,7 +246,7 @@ function remoteMarkdown(h,text,heading='') {
       case 'strong':case 'em':case 'del':return el(t.type,kids());
       case 'escape':case 'html':return t.text; case 'codespan':return el('code',t.text);
       case 'br':case 'hr':return el(t.type);
-      case 'code':return el('pre',h('code',null,t.text));
+      case 'toolBody':case 'code':return remoteCode(h,k,t.text,t.lang,en);
       case 'list':return h(t.ordered?'ol':'ul',{key:k,start:t.ordered?t.start:undefined},t.items.map((x,j)=>h('li',{key:j},x.task?h('input',{type:'checkbox',disabled:true,checked:!!x.checked}):null,build(x.tokens))));
       case 'checkbox':return null; // the list item already displays the task marker
       case 'table':{const row=(cells,j,tag)=>h('tr',{key:j},cells.map((c,i)=>h(tag,{key:i,style:{textAlign:t.align[i]||undefined}},build(c.tokens))));
@@ -246,9 +258,9 @@ function remoteMarkdown(h,text,heading='') {
   });
   try{return build(remoteMd.Lexer.lex(text,stepMdOptions));}catch{return fallback();}
 }
-function RemoteMarkdown({runtime,text,heading}) {
+function RemoteMarkdown({runtime,text,heading,en}) {
   const {h,useRef}=runtime, ref=useRef(null);
-  if(ref.current?.text!==text || ref.current.heading!==heading) ref.current={text,heading,body:remoteMarkdown(h,text,heading)};
+  if(ref.current?.text!==text || ref.current.heading!==heading || ref.current.en!==en) ref.current={text,heading,en,body:remoteMarkdown(h,text,heading,en)};
   return h('div',{className:'ga-step-markdown','data-slot':'aui_markdown-part'},ref.current.body);
 }
 // Peel off the leading protocol envelope only; literal tags in Markdown stay intact.
@@ -290,7 +302,7 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en, reading}
   const previewOnly=b&&b.n===step.n&&!hasDetails&&!error;
   const text=h('span',{className:'ga-step-heading'},view.heading), meta=view.turn&&h('small',{className:'ga-step-turn'},en?`Turn ${view.turn}`:`第 ${view.turn} 轮`);
   return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>{reading.open.set(JSON.stringify([key,task.input,step.title]),!open);setManual(!open);}},remoteIcon(h,open?'down':'right'),text,meta),
-    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody,heading:view.heading}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody,heading:view.heading,en}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
 function RemoteModels({runtime,params,en,online,run}) {

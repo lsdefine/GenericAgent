@@ -518,3 +518,7 @@
 .ga-step-markdown .ga-step-summary { font-weight:600; white-space:pre-wrap; }
 
 .ga-remote-scroll-content { display:flow-root; }
+
+.ga-step-markdown .ga-code-fold { max-width:100%; margin:.35rem 0; }
+.ga-code-fold > summary { cursor:pointer; width:fit-content; max-width:100%; color:var(--ui-text-secondary); font-size:.8125rem; }
+.ga-step-markdown .ga-code-fold pre,.ga-step-markdown .ga-md-plain { max-height:min(16rem,40vh); overflow:auto; box-sizing:border-box; max-width:100%; }

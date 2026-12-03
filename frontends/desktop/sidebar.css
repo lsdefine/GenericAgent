@@ -483,9 +483,9 @@
 .ga-remote-thread { height:100%; width:100%; min-height:0; display:flex; flex-direction:column; color:var(--foreground); }
 .ga-remote-thread header { display:flex; flex-direction:column; gap:3px; padding:10px 20px; border-bottom:1px solid var(--ui-stroke-tertiary); }
 .ga-remote-thread header strong { font-weight:600; font-size:0.875rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.ga-remote-thread small,.ga-remote-scroll > p { color:var(--ui-text-tertiary); font-size:0.75rem; }
+.ga-remote-thread small,.ga-remote-scroll-content > p { color:var(--ui-text-tertiary); font-size:0.75rem; }
 .ga-remote-scroll { min-height:0; overflow:auto; flex:1; padding:20px 16px; }
-.ga-remote-scroll article,.ga-remote-scroll > p { max-width:var(--composer-width,48.75rem); margin:0 auto 24px; }
+.ga-remote-scroll article,.ga-remote-scroll-content > p { max-width:var(--composer-width,48.75rem); margin:0 auto 24px; }
 .ga-remote-prompt { width:fit-content; max-width:85%; margin:0 0 12px auto; padding:8px 12px; border-radius:12px; background:var(--ui-chat-bubble-background,var(--semi-color-fill-0)); white-space:pre-wrap; overflow-wrap:anywhere; font-size:.875rem; line-height:1.55; }
 .ga-remote-step { border-inline-start:1px solid var(--ui-stroke-tertiary); padding-inline-start:10px; margin-block:2px; }
 .ga-remote-step button { display:flex; align-items:baseline; gap:6px; background:none; border:0; border-radius:5px; color:var(--ui-text-secondary); font:inherit; font-size:.8125rem; padding:4px 6px; text-align:start; cursor:pointer; overflow-wrap:anywhere; }
@@ -516,3 +516,5 @@
 .ga-step-static { display:flex; align-items:baseline; gap:6px; padding:4px 6px 4px 24px; font-size:.8125rem; }
 
 .ga-step-markdown .ga-step-summary { font-weight:600; white-space:pre-wrap; }
+
+.ga-remote-scroll-content { display:flow-root; }

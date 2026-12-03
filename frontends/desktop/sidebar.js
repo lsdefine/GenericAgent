@@ -266,9 +266,9 @@ function stepPresentation(raw, title, index, en) {
   const displayBody=m?raw.slice(m[0].length):(raw||'');
   return {turn,body:summary && summary!==heading?displayBody:body,displayBody,heading};
 }
-function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
+function RemoteStep({runtime, name, task, step, latest, c, persist, en, reading}) {
   const {h,useEffect,useState}=runtime, key=stepKey(task.i,step.j);
-  const [manual,setManual]=useState(null), [error,setError]=useState(false), [attempt,retry]=useState(0);
+  const [manual,setManual]=useState(()=>reading.open.get(JSON.stringify([key,task.input,step.title]))??null), [error,setError]=useState(false), [attempt,retry]=useState(0);
   const open=manual??latest, b=c.bodies[key];
   useEffect(()=>{
     if(!open || (b && b.n===step.n)) return;
@@ -289,7 +289,7 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
   const view=stepPresentation(b?.text,step.title,step.j,en), hasDetails=Boolean(view.body.trim());
   const previewOnly=b&&b.n===step.n&&!hasDetails&&!error;
   const text=h('span',{className:'ga-step-heading'},view.heading), meta=view.turn&&h('small',{className:'ga-step-turn'},en?`Turn ${view.turn}`:`第 ${view.turn} 轮`);
-  return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)},remoteIcon(h,open?'down':'right'),text,meta),
+  return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>{reading.open.set(JSON.stringify([key,task.input,step.title]),!open);setManual(!open);}},remoteIcon(h,open?'down':'right'),text,meta),
     open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody,heading:view.heading}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
@@ -367,10 +367,18 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
           caps.includes('llm')&&h(RemoteModels,{runtime,params,en,online,run}), send))),
     notice&&h('small',{role:'status'},notice));
 }
+// Window-local UI state, scoped to the Hub and peer; never fetch historical bodies just to scroll.
+const remoteReading=new Map();
+function readingFor(key){
+  const state=remoteReading.get(key)||{follow:true,top:0,open:new Map()};
+  remoteReading.delete(key);remoteReading.set(key,state);
+  if(remoteReading.size>64)remoteReading.delete(remoteReading.keys().next().value);
+  return state;
+}
 function RemoteThread({runtime,params,lang}) {
   const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);
   const [c]=useState(()=>readSnapshot(key)), [,render]=useState(0),[status,setStatus]=useState('loading');
-  const viewport=useRef(null),first=useRef(true), [rev,refresh]=useState(0), [run,setRun]=useState(Boolean(params.run));
+  const [reading]=useState(()=>readingFor(key)), viewport=useRef(null),content=useRef(null), [rev,refresh]=useState(0), [run,setRun]=useState(Boolean(params.run));
   function persist(){saveSnapshot(key,c);render(n=>n+1);}
   useVisiblePoll(runtime,async signal=>{
     try {
@@ -384,11 +392,24 @@ function RemoteThread({runtime,params,lang}) {
       c.run=Boolean(r.run);setRun(c.run);setStatus('online');
     } catch { if(!signal.aborted)setStatus('offline'); }
   },()=>c.run?5000:20000,rev);
-  runtime.useEffect(()=>{if(c.tasks.length&&first.current){first.current=false;const v=viewport.current;if(v)v.scrollTop=v.scrollHeight;}},[c.tasks.length]);
+  runtime.useEffect(()=>{
+    const v=viewport.current,body=content.current;
+    const align=()=>{if(reading.follow)v.scrollTop=v.scrollHeight;};
+    if(reading.follow)align();else v.scrollTop=reading.top;
+    let prev=v.scrollTop;
+    const track=()=>{
+      const y=v.scrollTop, gap=v.scrollHeight-v.clientHeight-y;
+      if(gap<=3)reading.follow=true;else if(y<prev)reading.follow=false;
+      prev=y;reading.top=y;
+    };
+    v.addEventListener('scroll',track,{passive:true});
+    const ro=new ResizeObserver(()=>{align();prev=v.scrollTop;});ro.observe(body);ro.observe(v);
+    return ()=>{ro.disconnect();v.removeEventListener('scroll',track);};
+  },[reading]);
   const last=c.tasks.at(-1), tail=last?.steps?.at(-1);
   return h('section',{className:'ga-remote-thread'},h('header',null,h('strong',null,params.title||params.name),h('small',null,params.hub+' · '+(status==='offline'?(en?'Offline · cached history':'离线 · 已缓存历史'):status==='loading'?(en?'Connecting…':'连接中…'):run?(en?'Running':'运行中'):(en?'Online':'在线')))),
-    h('div',{className:'ga-remote-scroll',ref:viewport},!c.tasks.length&&h('p',null,status==='loading'?(en?'Loading…':'正在载入…'):status==='offline'?(en?'No cached history':'暂无已缓存历史'):(en?'No history':'暂无历史')),
-      c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en}))))),
+    h('div',{className:'ga-remote-scroll',ref:viewport},h('div',{className:'ga-remote-scroll-content',ref:content},!c.tasks.length&&h('p',null,status==='loading'?(en?'Loading…':'正在载入…'):status==='offline'?(en?'No cached history':'暂无已缓存历史'):(en?'No history':'暂无历史')),
+      c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en,reading})))))),
     h(RemoteComposer,{runtime,params,en,run,status,onRefresh:()=>refresh(n=>n+1)}));
 }
 function RemotePage(props){ return props.runtime.h(RemoteThread,{...props,key:JSON.stringify([props.params.scope,props.params.name])}); }

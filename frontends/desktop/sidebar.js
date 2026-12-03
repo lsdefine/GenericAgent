@@ -12,59 +12,36 @@ function formatAge(dateVal) {
   return `${days}d`;
 }
 function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick }) {
-  const { h, Fragment, useState, useRef, useEffect, useCallback, Dropdown, Modal, Codicon } = runtime;
-  const { renameSession, deleteSession, pinSession } = actions;
+  const { h, Fragment, useState, useRef, useEffect, Dropdown, Modal, Codicon } = runtime;
   const [menuOpen, setMenuOpen] = useState(false);
-  const [renaming, setRenaming] = useState(false);
-  const [renameValue, setRenameValue] = useState("");
-  const inputRef = useRef(null);
+  const [renameValue, setRenameValue] = useState(null);
+  const renaming = renameValue !== null, inputRef = useRef(null);
   useEffect(() => {
-    if (renaming) {
-      inputRef.current?.focus();
-      inputRef.current?.select();
-    }
+    if (renaming) { inputRef.current?.focus(); inputRef.current?.select(); }
   }, [renaming]);
-  const handleRenameStart = useCallback(() => {
-    setRenameValue(session.title || "");
-    setRenaming(true);
-    setMenuOpen(false);
-  }, [session.title]);
-  const handleRenameConfirm = useCallback(() => {
-    const trimmed = renameValue.trim();
-    if (trimmed && trimmed !== session.title) {
-      renameSession(session.id, trimmed);
-    }
-    setRenaming(false);
-  }, [renameValue, session.id, session.title, renameSession]);
-  const handleRenameCancel = useCallback(() => {
-    setRenaming(false);
-  }, []);
-  const handleRenameKeyDown = useCallback((e) => {
+  function confirmRename() {
+    const title = renameValue.trim();
+    if (title && title !== session.title) actions.renameSession(session.id, title);
+    setRenameValue(null);
+  }
+  function renameKey(e) {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-    if (e.key === "Enter") {
-      e.preventDefault();
-      handleRenameConfirm();
-    } else if (e.key === "Escape") {
-      e.preventDefault();
-      handleRenameCancel();
-    }
-  }, [handleRenameConfirm, handleRenameCancel]);
-  const handlePin = useCallback(() => {
-    setMenuOpen(false);
-    setTimeout(() => pinSession(session.id, !session.pinned), 0);
-  }, [session.id, session.pinned, pinSession]);
-  const handleDelete = useCallback(() => {
-    setMenuOpen(false);
-    setTimeout(() => {
-      Modal.confirm({
-        title: t("session.delete"),
-        content: t("session.deleteConfirm"),
-        okType: "danger",
-        onOk: () => deleteSession(session.id)
-      });
-    }, 0);
-  }, [session.id, deleteSession, t]);
-  const menu = h(Dropdown.Menu, { className: "ga-session-menu" }, h(Dropdown.Item, { onClick: handleRenameStart }, h(Codicon, { name: "edit", size: "0.875rem" }), h("span", null, t("session.rename"))), h(Dropdown.Item, { onClick: handlePin }, h(Codicon, { name: "pin", size: "0.875rem" }), h("span", null, session.pinned ? t("session.unpin") : t("session.pin"))), h(Dropdown.Item, { type: "danger", onClick: handleDelete }, h(Codicon, { name: "trash", size: "0.875rem" }), h("span", null, t("session.delete"))));
+    if (e.key !== 'Enter' && e.key !== 'Escape') return;
+    e.preventDefault();
+    if (e.key === 'Enter') confirmRename(); else setRenameValue(null);
+  }
+  function item(icon, label, act, type) {
+    return h(Dropdown.Item, {type, onClick: () => { setMenuOpen(false); act(); }},
+      h(Codicon, {name:icon, size:'0.875rem'}), h('span', null, t(label)));
+  }
+  const menu = h(Dropdown.Menu, {className:'ga-session-menu'},
+    item('edit', 'session.rename', () => setRenameValue(session.title || '')),
+    item('pin', session.pinned ? 'session.unpin' : 'session.pin', () =>
+      setTimeout(() => actions.pinSession(session.id, !session.pinned), 0)),
+    item('trash', 'session.delete', () => setTimeout(() => Modal.confirm({
+      title:t('session.delete'), content:t('session.deleteConfirm'), okType:'danger',
+      onOk:() => actions.deleteSession(session.id)
+    }), 0), 'danger'));
   return h(
     "div",
     {
@@ -80,8 +57,8 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
         className: "ga-session-rename-input",
         value: renameValue,
         onChange: (e) => setRenameValue(e.target.value),
-        onKeyDown: handleRenameKeyDown,
-        onBlur: handleRenameConfirm,
+        onKeyDown: renameKey,
+        onBlur: confirmRename,
         onClick: (e) => e.stopPropagation()
       }
     ) : h("span", { className: "ga-session-title" }, session.title || "Untitled")),
@@ -115,25 +92,16 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
     ))
   );
 }
-function SessionSectionHeader({ runtime, label, count, open: controlledOpen, onToggle, onAction, defaultOpen = true }) {
-  const { h, useState, Codicon } = runtime;
-  const [internalOpen, setInternalOpen] = useState(defaultOpen);
-  const isOpen = controlledOpen ?? internalOpen;
-  function toggle() {
-    const next = !isOpen;
-    setInternalOpen(next);
-    onToggle?.(next);
-  }
+function SessionSectionHeader({ runtime, label, count, open, onToggle, onAction }) {
+  const { h, Codicon } = runtime;
   function handleAction(e) {
     e.stopPropagation();
     onAction?.();
   }
-  return h("div", { className: "ga-section-header", onClick: toggle }, h("span", { className: "ga-section-dot" }), h("span", { className: "ga-section-label" }, label), h("span", { className: "ga-section-count" }, count), h("span", { className: `ga-section-chevron${isOpen ? " open" : ""}` }, h(Codicon, { name: "chevron-right", size: "0.625rem" })), onAction && h("button", { type: "button", className: "ga-section-action", onClick: handleAction }, h(Codicon, { name: "add", size: "0.75rem" })));
+  return h("div", { className: "ga-section-header", onClick: () => onToggle(!open) }, h("span", { className: "ga-section-dot" }), h("span", { className: "ga-section-label" }, label), h("span", { className: "ga-section-count" }, count), h("span", { className: `ga-section-chevron${open ? " open" : ""}` }, h(Codicon, { name: "chevron-right", size: "0.625rem" })), onAction && h("button", { type: "button", className: "ga-section-action", onClick: handleAction }, h(Codicon, { name: "add", size: "0.75rem" })));
 }
 const NAV_ITEMS = [
-  { key: "services", icon: "symbol-misc", textKey: "nav.services" },
-  { key: "collab", icon: "robot", textKey: "nav.collab" },
-  { key: "token", icon: "graph", textKey: "nav.token" }
+  ['chat','comment'], ['services','symbol-misc'], ['collab','robot'], ['token','graph']
 ];
 const apiVersion = 1;
 // Directory polling never loads message or step bodies. Controls target one selected peer.
@@ -493,27 +461,14 @@ function Sidebar({ runtime, actions, state, t, lang }) {
     return tb - ta;
   });
   const filtered = searchQuery.trim() ? sorted.filter((s) => s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())) : sorted;
-  return h("div", { className: "ga-left-sidebar" }, h("nav", { className: "ga-nav-rail", "aria-label": "Main navigation" }, h(
-    "button",
-    {
-      type: "button",
-      className: "ga-nav-btn",
-      onClick: handleNewSession
-    },
-    h("span", { className: "ga-nav-icon" }, h(Codicon, { name: "comment", size: "1rem" })),
-    h("span", { className: "ga-nav-label" }, t("nav.chat"))
-  ), NAV_ITEMS.map((item) => h(
-    "button",
-    {
-      key: item.key,
-      type: "button",
-      className: `ga-nav-btn${activePage === item.key ? " active" : ""}`,
-      onClick: () => setPage(item.key),
-      "aria-current": activePage === item.key ? "page" : void 0
-    },
-    h("span", { className: "ga-nav-icon" }, h(Codicon, { name: item.icon, size: "1rem" })),
-    h("span", { className: "ga-nav-label" }, t(item.textKey))
-  ))), h("div", { className: "ga-sidebar-search" }, h(
+  const nav = NAV_ITEMS.map(([key,icon]) => {
+    const active = key !== 'chat' && activePage === key;
+    return h('button', {key, type:'button', className:'ga-nav-btn'+(active?' active':''),
+      onClick:key==='chat'?handleNewSession:()=>setPage(key), 'aria-current':active?'page':undefined},
+      h('span',{className:'ga-nav-icon'},h(Codicon,{name:icon,size:'1rem'})),
+      h('span',{className:'ga-nav-label'},t('nav.'+key)));
+  });
+  return h("div", { className: "ga-left-sidebar" }, h("nav", { className: "ga-nav-rail", "aria-label": "Main navigation" }, nav), h("div", { className: "ga-sidebar-search" }, h(
     Input,
     {
       prefix: h(IconSearchStroked, { style: { fontSize: 14 } }),

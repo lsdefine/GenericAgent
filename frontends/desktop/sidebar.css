@@ -9,25 +9,6 @@
   padding-top: 36px;
 }
 
-.ga-sidebar-brand {
-  flex-shrink: 0;
-  padding: 8px 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ga-brand-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--semi-color-text-0);
-}
-
-.ga-brand-sub {
-  font-size: 10px;
-  color: var(--semi-color-text-2);
-}
-
 /* Nav Rail — ported from Hermes nav-rail.tsx */
 .ga-nav-rail {
   flex-shrink: 0;
@@ -463,11 +444,6 @@
 
 .ga-settings-btn:hover {
   background: var(--semi-color-fill-0);
-}
-
-.ga-footer-ver {
-  font-size: 11px;
-  color: var(--semi-color-text-3);
 }
 
 

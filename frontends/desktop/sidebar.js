@@ -219,14 +219,14 @@ const stepSummaryToken=(src)=>{
 const stepMdOptions={gfm:true,extensions:{
   block:[stepSummaryToken],inline:[stepSummaryToken]
 }};
-function remoteMarkdown(h,text) {
+function remoteMarkdown(h,text,heading='') {
   // Match Desktop's large-message ceiling. No remote HTML or automatic media loads.
   const fallback=()=>h('pre',{className:'ga-md-plain'},text);
   if(text.length>150000) return fallback();
   const build=ts=>ts.map((t,k)=>{
     const el=(tag,...children)=>h(tag,{key:k},...children), kids=()=>t.tokens?build(t.tokens):t.text;
     switch(t.type){
-      case 'stepSummary':return h('strong',{key:k,className:'ga-step-summary'},t.text);
+      case 'stepSummary':return t.text.trim()===heading && /<\/summary>$/i.test(t.raw.trimEnd())?null:h('strong',{key:k,className:'ga-step-summary'},t.text);
       case 'space':return null;
       case 'paragraph':return el('p',kids()); case 'heading':return el('h'+t.depth,kids());
       case 'text':return t.tokens?el('span',kids()):t.text;
@@ -246,9 +246,9 @@ function remoteMarkdown(h,text) {
   });
   try{return build(remoteMd.Lexer.lex(text,stepMdOptions));}catch{return fallback();}
 }
-function RemoteMarkdown({runtime,text}) {
+function RemoteMarkdown({runtime,text,heading}) {
   const {h,useRef}=runtime, ref=useRef(null);
-  if(ref.current?.text!==text) ref.current={text,body:remoteMarkdown(h,text)};
+  if(ref.current?.text!==text || ref.current.heading!==heading) ref.current={text,heading,body:remoteMarkdown(h,text,heading)};
   return h('div',{className:'ga-step-markdown','data-slot':'aui_markdown-part'},ref.current.body);
 }
 // Peel off the leading protocol envelope only; literal tags in Markdown stay intact.
@@ -262,7 +262,9 @@ function stepPresentation(raw, title, index, en) {
   else if(/^<summary>/i.test(body.trimStart())){summary=body.trimStart().slice(9).replace(/<[^>]*$/, '').trim();body='';}
   const indexed=String(title||'').trim();
   const generic=!indexed||/^step \d+$/i.test(indexed)||marker.test(indexed)||/^<\/?summary>/i.test(indexed);
-  return {turn,body,displayBody:m?raw.slice(m[0].length):(raw||''),heading:summary||(!generic&&indexed)||(en?`Step ${index+1}`:`步骤 ${index+1}`)};
+  const heading=(!generic&&indexed)||summary||(en?`Step ${index+1}`:`步骤 ${index+1}`);
+  const displayBody=m?raw.slice(m[0].length):(raw||'');
+  return {turn,body:summary && summary!==heading?displayBody:body,displayBody,heading};
 }
 function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
   const {h,useEffect,useState}=runtime, key=stepKey(task.i,step.j);
@@ -288,7 +290,7 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
   const previewOnly=b&&b.n===step.n&&!hasDetails&&!error;
   const text=h('span',{className:'ga-step-heading'},view.heading), meta=view.turn&&h('small',{className:'ga-step-turn'},en?`Turn ${view.turn}`:`第 ${view.turn} 轮`);
   return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)},remoteIcon(h,open?'down':'right'),text,meta),
-    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.displayBody,heading:view.heading}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
 function RemoteModels({runtime,params,en,online,run}) {

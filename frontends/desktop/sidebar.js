@@ -223,7 +223,7 @@ const toolBodyToken=src=>{
 };
 // Only treat fences as tool payloads after the exact transcript marker.
 function nativeToolToken(src){
-  const head=/^🛠️ Tool: `([^`\n]+)`[ \t]+📥 args:[ \t]*\n/.exec(src);
+  const head=/^🛠️? Tool: (?:`([^`\n]+)`|([\w.-]+))[ \t]+📥 args:[ \t]*(?:\n|$)/.exec(src);
   if(!head)return;
   const fence=(body,delimiter)=>{
     const nl=body.indexOf('\n');
@@ -231,18 +231,19 @@ function nativeToolToken(src){
     const rest=body.slice(nl+1),end=new RegExp('^'+delimiter+'[ \\t]*(?:\\n|$)','m').exec(rest);
     return {text:end?rest.slice(0,end.index).replace(/\n$/,''):rest,n:end?nl+1+end.index+end[0].length:body.length};
   };
-  const args=fence(src.slice(head[0].length),'````');if(!args)return;
+  const name=head[1]||head[2],tail=src.slice(head[0].length);
+  const args=fence(tail,'````');if(!args)return {type:'nativeTool',raw:head[0],name};
   let n=head[0].length+args.n;
   const space=/^\n*/.exec(src.slice(n))[0],result=fence(src.slice(n+space.length),'`````');
   if(result)n+=space.length+result.n;
-  return {type:'nativeTool',raw:src.slice(0,n),name:head[1],args:args.text,result:result?.text};
+  return {type:'nativeTool',raw:src.slice(0,n),name,args:args.text,result:result?.text};
 }
 function toolFold(h,k,text,label,en){
   const n=text.split('\n').length,count=en?`${n} ${n===1?'line':'lines'}`:`${n} 行`;
   return h('details',{key:k,className:'ga-code-fold'},h('summary',null,label,' · ',count),h('pre',null,h('code',null,text)));
 }
 const stepMdOptions={gfm:true,extensions:{
-  block:[stepSummaryToken,toolBodyToken,nativeToolToken],startBlock:[s=>{const i=s.indexOf("\n🛠️ Tool: `");return i<0?undefined:i+1;}],inline:[stepSummaryToken]
+  block:[stepSummaryToken,toolBodyToken,nativeToolToken],startBlock:[s=>{const i=s.search(/\n🛠️? Tool: /);return i<0?undefined:i+1;}],inline:[stepSummaryToken]
 }};
 function remoteMarkdown(h,text,heading='',en=false) {
   // Match Desktop's large-message ceiling. No remote HTML or automatic media loads.
@@ -260,7 +261,10 @@ function remoteMarkdown(h,text,heading='',en=false) {
       case 'escape':case 'html':return t.text; case 'codespan':return el('code',t.text);
       case 'br':case 'hr':return el(t.type);
       case 'toolBody':return toolFold(h,k,t.text,t.lang,en);
-      case 'nativeTool':return el('div',toolFold(h,'args',t.args,t.name+(en?' · Arguments':' · 参数'),en),t.result!==undefined&&toolFold(h,'result',t.result,t.name+(en?' · Output':' · 输出'),en));
+      case 'nativeTool':{
+        const part=(label,value)=>value!==undefined&&h('div',null,h('small',null,label),h('pre',null,h('code',null,value)));
+        return h('details',{key:k,className:'ga-code-fold'},h('summary',null,'🛠️ ',t.name),part(en?'Arguments':'参数',t.args),part(en?'Output':'输出',t.result));
+      }
       case 'code':return el('pre',h('code',null,t.text));
       case 'list':return h(t.ordered?'ol':'ul',{key:k,start:t.ordered?t.start:undefined},t.items.map((x,j)=>h('li',{key:j},x.task?h('input',{type:'checkbox',disabled:true,checked:!!x.checked}):null,build(x.tokens))));
       case 'checkbox':return null; // the list item already displays the task marker

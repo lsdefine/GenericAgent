@@ -646,3 +646,8 @@
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Keep the local chat composer at the same density as the remote composer. */
+.chat-view-root [data-slot="composer-surface"] { --composer-control-size:1.5rem; --composer-input-min-height:2rem; padding-block:.3125rem; }
+.chat-view-root [data-slot="composer-rich-input"] { box-sizing:border-box; }
+.chat-view-root [data-slot="composer-toolbar"] { margin-top:0; padding-top:.125rem; }

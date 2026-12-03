@@ -510,3 +510,7 @@
 .ga-remote-compose [data-slot="model-chip"] { max-width:min(100%,18rem); }
 .ga-remote-compose [data-slot="composer-cta"] { flex-shrink:0; }
 .ga-remote-compose small { display:block; margin:4px 6px 0; }
+
+.ga-step-heading { color:var(--ui-text-primary,var(--foreground)); }
+.ga-step-turn { white-space:nowrap; color:var(--ui-text-secondary); font-size:.6875rem; }
+.ga-step-static { display:flex; align-items:baseline; gap:6px; padding:4px 6px 4px 24px; font-size:.8125rem; }

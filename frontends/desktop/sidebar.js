@@ -241,6 +241,19 @@ function RemoteMarkdown({runtime,text}) {
   if(ref.current?.text!==text) ref.current={text,body:remoteMarkdown(h,text)};
   return h('div',{className:'ga-step-markdown','data-slot':'aui_markdown-part'},ref.current.body);
 }
+// Peel off the leading protocol envelope only; literal tags in Markdown stay intact.
+function stepPresentation(raw, title, index, en) {
+  let body=raw||'', turn=null, summary='';
+  const marker=/^(?:[ \t]*\r?\n)*[ \t]{0,3}(?:\*\*)?LLM Running \(Turn (\d+)\) \.\.\.(?:\*\*)?[ \t]*(?:\r?\n|$)/i;
+  const m=marker.exec(body);
+  if(m){turn=m[1];body=body.slice(m[0].length);}
+  const envelope=/^(?:[ \t]*\r?\n)*[ \t]{0,3}<summary>([\s\S]*?)<\/summary>[ \t]*(?:\r?\n)?/i.exec(body);
+  if(envelope){summary=envelope[1].trim();body=body.slice(envelope[0].length);}
+  else if(/^<summary>/i.test(body.trimStart())){summary=body.trimStart().slice(9).replace(/<[^>]*$/, '').trim();body='';}
+  const indexed=String(title||'').trim();
+  const generic=!indexed||/^step \d+$/i.test(indexed)||marker.test(indexed)||/^<\/?summary>/i.test(indexed);
+  return {turn,body,heading:summary||(!generic&&indexed)||(en?`Step ${index+1}`:`步骤 ${index+1}`)};
+}
 function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
   const {h,useEffect,useState}=runtime, key=stepKey(task.i,step.j);
   const [manual,setManual]=useState(null), [error,setError]=useState(false), [attempt,retry]=useState(0);
@@ -261,8 +274,11 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
     load();document.addEventListener('visibilitychange',load);
     return ()=>{ac.abort();document.removeEventListener('visibilitychange',load);};
   },[open,step.n,step.title,attempt]);
-  return h('div',{className:'ga-remote-step'}, h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)}, remoteIcon(h,open?'down':'right'),h('span',null,step.title||`Step ${step.j+1}`)),
-    open && b && h(RemoteMarkdown,{runtime,text:b.text}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
+  const view=stepPresentation(b?.text,step.title,step.j,en), hasDetails=Boolean(view.body.trim());
+  const previewOnly=b&&b.n===step.n&&!hasDetails&&!error;
+  const text=h('span',{className:'ga-step-heading'},view.heading), meta=view.turn&&h('small',{className:'ga-step-turn'},en?`Turn ${view.turn}`:`第 ${view.turn} 轮`);
+  return h('div',{className:'ga-remote-step'}, previewOnly?h('div',{className:'ga-step-static'},text,meta):h('button',{type:'button','aria-expanded':open,onClick:()=>setManual(!open)},remoteIcon(h,open?'down':'right'),text,meta),
+    open && hasDetails && h(RemoteMarkdown,{runtime,text:view.body}),open && error && h('button',{type:'button',onClick:()=>retry(n=>n+1)},en?'Retry':'重试'),open && !b && !error && h('small',null,en?'Loading…':'正在载入…'));
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
 function RemoteModels({runtime,params,en,online,run}) {

@@ -266,17 +266,23 @@ function RemoteStep({runtime, name, task, step, latest, c, persist, en}) {
 }
 // Share Desktop's model-* style slots, not its local chat/settings stores.
 function RemoteModels({runtime,params,en,online,run}) {
-  const {h,useState,useRef,useEffect}=runtime, [open,show]=useState(false),[models,setModels]=useState(null),[q,search]=useState(''),[busy,pending]=useState(false),[err,fail]=useState(''),[compact,shrink]=useState(false);
+  const {h,useState,useRef,useEffect}=runtime, [open,show]=useState(false),[models,setModels]=useState(null),[q,search]=useState(''),[busy,pending]=useState(false),[err,fail]=useState('');
   const root=useRef(null), lock=useRef(false),mounted=useRef(false);
-  useEffect(()=>{mounted.current=true;const bar=root.current.parentElement,ro=new ResizeObserver(entries=>shrink(entries[0].contentRect.width<320));ro.observe(bar);return ()=>{mounted.current=false;ro.disconnect();};},[]);
+  useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+  const reported=typeof params.llm==='string'?params.llm.trim():'';
   useEffect(()=>{if(!online)show(false);},[online]);
   useEffect(()=>{
-    if(!open)return;
-    const ac=new AbortController();setModels(null);fail('');search('');
+    if(!online||(!open&&(reported||models)))return;
+    const ac=new AbortController();fail('');
     hubGet('llms',{name:params.name},ac.signal).then(r=>{if(!ac.signal.aborted)setModels(r);}).catch(()=>{if(!ac.signal.aborted)fail(en?'Model list unavailable':'暂时无法获取模型列表');});
+    return ()=>ac.abort();
+  },[open,online,params.name,reported]);
+  useEffect(()=>{
+    if(!open)return;
+    search('');
     const outside=e=>{if(!root.current?.contains(e.target))show(false);},esc=e=>{if(e.key==='Escape')show(false);};
     document.addEventListener('mousedown',outside);document.addEventListener('keydown',esc);
-    return ()=>{ac.abort();document.removeEventListener('mousedown',outside);document.removeEventListener('keydown',esc);};
+    return ()=>{document.removeEventListener('mousedown',outside);document.removeEventListener('keydown',esc);};
   },[open,params.name]);
   async function select(no){
     if(lock.current||run||!online||!models)return;
@@ -289,9 +295,9 @@ function RemoteModels({runtime,params,en,online,run}) {
     }catch(e){if(mounted.current)fail(e.message==='busy'?(en?'Session is running':'远端会话正在运行，不能切换模型'):(en?'Switch unconfirmed. Reopen to check.':'未确认切换，请重新打开菜单核对。'));}
     finally{lock.current=false;if(mounted.current)pending(false);}
   }
-  const label=models?.items[models.cur]||params.llm||(en?'Model':'模型'), slot=(name,props={})=>({'data-slot':name,...props});
+  const label=models?.items[models.cur]||reported||(err||!online?(en?'Model unknown':'模型未知'):(en?'Reading model…':'读取模型…')), slot=(name,props={})=>({'data-slot':name,...props});
   const rows=models?.items.map((name,no)=>({name,no})).filter(x=>x.name.toLowerCase().includes(q.trim().toLowerCase()));
-  return h('div',slot('model-selector',{ref:root}),h('button',slot('model-chip',{type:'button',disabled:!online||busy,title:label,'aria-label':label,'aria-expanded':open,'data-open':open?'':undefined,onClick:()=>show(!open)}),!compact&&h('span',slot('model-chip-label'),label),h('span',slot('model-chip-caret',{'data-open':open?'':undefined}),h('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':true},h('path',{d:'M2.5 3.5L5 6.5l2.5-3',stroke:'currentColor',fill:'none'})))),
+  return h('div',slot('model-selector',{ref:root}),h('button',slot('model-chip',{type:'button',disabled:!online||busy,title:label,'aria-label':label,'aria-expanded':open,'data-open':open?'':undefined,onClick:()=>show(!open)}),h('span',slot('model-chip-label'),label),h('span',slot('model-chip-caret',{'data-open':open?'':undefined}),h('svg',{width:10,height:10,viewBox:'0 0 10 10','aria-hidden':true},h('path',{d:'M2.5 3.5L5 6.5l2.5-3',stroke:'currentColor',fill:'none'})))),
     open&&h('div',slot('model-menu'),h('div',slot('model-menu-search'),h('input',slot('model-menu-search-input',{autoFocus:true,'aria-label':en?'Search models':'搜索模型',placeholder:en?'Search models':'搜索模型',value:q,onChange:e=>search(e.target.value)}))),h('div',slot('model-menu-body'),rows?.map(({name,no})=>h('button',slot('model-menu-item',{key:no,type:'button',disabled:busy||run||!online,'data-active':no===models.cur?'':undefined,onClick:()=>select(no)}),no===models.cur&&h('span',slot('model-check'),'✓'),h('span',slot('model-menu-name'),name))),(!rows?.length||err||run)&&h('div',slot('model-menu-empty',{role:'status'}),err||(run?(en?'Session is running':'运行中，不能切换模型'):models?(en?'No matches':'没有匹配的模型'):(en?'Loading…':'加载中…'))))));
 }
 function RemoteComposer({runtime,params,en,run,status,onRefresh}) {

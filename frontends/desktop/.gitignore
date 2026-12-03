@@ -2,3 +2,6 @@
 !/.gitignore
 !/chat-view.js
 !/chat.css
+!/sidebar.js
+!/sidebar.css
+!/SIDEBAR.md

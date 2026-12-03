@@ -363,6 +363,7 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
   const {h,useRef,useState,useEffect}=runtime, [draft,setDraft]=useState(''),[pending,setPending]=useState(false),[notice,setNotice]=useState('');
   const lock=useRef(false),last=useRef(null),mounted=useRef(true);
   useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+  useEffect(()=>{if(!notice)return;const timer=setTimeout(()=>setNotice(''),8000);return ()=>clearTimeout(timer);},[notice]);
   const caps=params.caps||[], op=run?'abort':'put', online=status==='online',can=caps.includes(op);
   const disabled=!online||!can||pending||(!run&&!draft.trim());
   const label=run?(en?'Stop':'停止'):(en?'Send':'发送');
@@ -396,7 +397,7 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
         h('div',{'data-slot':'composer-toolbar-left'}),
         h('div',{'data-slot':'composer-toolbar-right'},
           caps.includes('llm')&&h(RemoteModels,{runtime,params,en,online,run}), send))),
-    notice&&h('small',{role:'status'},notice));
+    notice&&h('div',{className:'ga-remote-toast'},h('span',{role:'alert'},notice),h('button',{type:'button','aria-label':en?'Dismiss':'关闭提示',onClick:()=>setNotice('')},'×')));
 }
 // Window-local UI state, scoped to the Hub and peer; never fetch historical bodies just to scroll.
 const remoteReading=new Map();

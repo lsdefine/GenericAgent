@@ -537,7 +537,7 @@
   min-height:0; overflow-y:auto; overscroll-behavior-y:contain; scrollbar-width:thin;
 }
 .ga-session-section:has(> .ga-remote-list > div:not(.ga-section-header)) > .ga-session-list {
-  flex:0 1 auto; max-height:min(161px,45%);
+  flex:0 1 auto; max-height:min(269px,45%); /* ten 26px rows plus nine 1px gaps */
 }
 .ga-remote-list { min-height:0; flex:0 1 auto; overflow-y:auto; overscroll-behavior-y:contain; scrollbar-width:thin; }
 .ga-remote-list:has(> div:not(.ga-section-header)) { flex:1 1 0; }

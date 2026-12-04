@@ -1019,6 +1019,16 @@ def _fix_messages(messages):
             m['content'] = [got.get(u) or {"type": "tool_result", "tool_use_id": u, "content": "(error)"} for u in prev_uses] + rest
             prev_uses = []
     for m in merged: m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'text' and not (b.get('text') or '').strip())] or [{"type": "text", "text": "."}]
+    # History hygiene: a session loaded from disk / an older build may still carry DSML
+    # markers inside assistant text.  Scrub them here (non-latching: never touches the
+    # per-parse _DSML_LEAK latch used by the leak guard) so a polluted history cannot
+    # keep teaching the model the broken shape.
+    for m in merged:
+        if m['role'] != 'assistant': continue
+        for b in m['content']:
+            if isinstance(b, dict) and b.get('type') == 'text':
+                t = b.get('text') or ''
+                if 'DSML' in t: b['text'] = _DSML_PATTERN.sub('', t)
     return merged
 
 def _cc_system(system, compat='off'):  # off | simple | half(未来 full)
@@ -1322,6 +1332,7 @@ class NativeToolClient:
         self.backend.system = self._thinking_prompt()
         self.name = self.backend.name
         self._pending_tool_ids = []
+        self._hist_len_before_ask = None  # history length before this turn's ask(), for DSML rewind
         self.log_path = None
     def set_system(self, extra_system):
         combined = f"{extra_system}\n\n{self._thinking_prompt()}" if extra_system else self._thinking_prompt()
@@ -1354,6 +1365,7 @@ class NativeToolClient:
         merged = {"role": "user", "content": final_content}
         prompt_raw = '{"role": "user", "content": [\n' + ",\n".join(json.dumps(b, ensure_ascii=False) for b in final_content) + "]}"
         _write_llm_log('Prompt', prompt_raw, self.log_path)
+        self._hist_len_before_ask = len(getattr(self.backend, 'history', None) or [])
         gen = self.backend.ask(merged)
         try:
             while True: 
@@ -1362,6 +1374,33 @@ class NativeToolClient:
         if resp: _write_llm_log('Response', resp.raw, self.log_path, model=self.backend.model)
         if resp and hasattr(resp, 'tool_calls') and resp.tool_calls: self._pending_tool_ids = [tc.id for tc in resp.tool_calls]
         return resp
+
+    def rewind_leaked_turn(self):
+        """Undo the assistant message this turn's ask() appended, for DSML leak recovery.
+
+        Why: a leaked DSML pseudo-call is stripped of its markers by the parser, but the
+        *parameter payload* between them survives as plain text.  Once that message sits in
+        history the model reads it as its own prior output and keeps re-emitting the same
+        broken shape next turn -- a prion-like self-infection.  Dropping the message we just
+        wrote puts history back where it was before the bad turn, so the retry starts clean.
+
+        Only the assistant messages appended since this turn's ask() started are removed (the
+        user prompt is kept so the retry still knows the task), and never a message carrying a
+        real tool_use (its tool_result pairing must stay intact).
+        Returns True when something was dropped.
+        """
+        hist = getattr(self.backend, 'history', None)
+        base = getattr(self, '_hist_len_before_ask', None)
+        if not isinstance(hist, list) or not isinstance(base, int) or len(hist) <= base: return False
+        victims = [i for i in range(base, len(hist)) if isinstance(hist[i], dict) and hist[i].get('role') == 'assistant']
+        if not victims: return False
+        def _has_tool(m):
+            c = m.get('content')
+            return isinstance(c, list) and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in c)
+        if any(_has_tool(hist[i]) for i in victims): return False
+        for i in reversed(victims): del hist[i]
+        print(f'[DSML] rewound {len(victims)} assistant message(s) injected by the leaked pseudo-call.')
+        return True
 
 def resolve_session(cfg_name, cfg=None):
     if cfg is None: cfg = reload_mykeys()[0].get(cfg_name)

@@ -468,6 +468,15 @@ class GenericAgentHandler(BaseHandler):
         if self._empty_ct >= 3: return StepOutcome({}, should_exit=True)
         return StepOutcome({}, next_prompt=prompt)
 
+    def _rewind_leaked_turn(self, response):
+        '''DSML 伪调用一旦留在历史里，模型会把它当自己的上轮输出继续模仿（朊病毒效应）。
+        这里把本轮 ask() 刚写入 history 的那条 assistant 消息整条退回，让重试从干净历史开始。'''
+        if getattr(response, 'tool_calls', None): return False
+        fn = getattr(getattr(self.parent, 'llmclient', None), 'rewind_leaked_turn', None)
+        if not callable(fn): return False
+        try: return bool(fn())
+        except Exception: return False
+
     def do_no_tool(self, args, response):
         '''这是一个特殊工具，由引擎自主调用，不要包含在TOOLS_SCHEMA里。
         当模型在一轮中未显式调用任何工具时，由引擎自动触发。
@@ -481,6 +490,7 @@ class GenericAgentHandler(BaseHandler):
             return self._retry_or_exit("[ERROR] Incomplete response. Regenerate and tooluse.")
         tail = content.rstrip()[-50:]
         if 'DSML' in tail or (tail.endswith('>') and not tail.rstrip().endswith('</summary>')):
+            self._rewind_leaked_turn(response)
             return self._retry_or_exit("[ERROR] No tool was called and the response ended with DSML or an XML-like tag. If action is needed, use proper tool calls; otherwise, finish with a plain-language explanation rather than a tag.")
         if 'max_tokens !!!]' in content[-100:]:
             return self._retry_or_exit("[ERROR] max_tokens limit reached. Use multi small steps to do it.")
@@ -488,8 +498,11 @@ class GenericAgentHandler(BaseHandler):
         # 只认「裸写」的标记：回复里用反引号/围栏**引用**该标记（写文档、报 issue）不是泄漏
         _visible_tail = strip_code_spans(content[-4000:])[-200:]
         if getattr(response, 'dsml_leak', False) or re.search(r'</?[|｜‖]{1,2}DSML', _visible_tail):
-            # 模型把工具调用写成了 DSML 标记文本(多种变体/跨 chunk 泄漏)，本回合其实没真正调用工具
-            yield "[Warn] DSML tool-call markup leaked into content, no real tool call. Retrying...\n"
+            # 模型把工具调用写成了 DSML 标记文本(多种变体/跨 chunk 泄漏)，本回合其实没真正调用工具。
+            # 必须把这条 assistant 消息从历史里退回：标记虽被剥离，参数正文残留会被模型当成
+            # 自己的上轮输出继续模仿（朊病毒式自感染），不清掉重试多少次都还是同一形状。
+            yield "[Warn] DSML tool-call markup leaked into content, no real tool call. Rewinding the polluted turn. Retrying...\n"
+            self._rewind_leaked_turn(response)
             return self._retry_or_exit("[ERROR] Your tool call leaked as raw DSML markup text instead of a real tool call. Regenerate this turn and call the tool normally.")
         
         # 模型把工具调用写成了文本 XML（完整 <code_run>…</code_run> 或截断的 <code_run">），

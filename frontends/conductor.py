@@ -354,7 +354,10 @@ class SubagentPool:
     def input_subagent(self, sid: str, msg: str, llm: Any = None) -> dict:
         with self.lock: s = self.subagents.get(sid)
         if not s: return {"error": "subagent not found", "id": sid}
-        if s.status == "running": return {"error": "subagent is still running, cannot input/reply. Start a new subagent instead.", "id": sid}
+        if s.status == "running":
+            s.agent.intervene = "\n".join(filter(None, (s.agent.intervene, msg)))
+            return {"id": sid, "status": "running", "delivery": "intervention_sent",
+                    "instruction": "Intervention sent. If an immediate redirect is needed: abort, then input."}
         _select_llm(s.agent, llm)
         s.prompt = msg
         s.reply = ""
@@ -382,7 +385,7 @@ GET /files?path=...\t列举目录（默认temp，最高到GA上一级）
 GET /file?path=...\t下载文件
 POST /file?name=...\t上传到temp/uploads
 POST /subagent/{{id}}\tbody: {{"action": "keyinfo", "msg": "..."}}\t注入key_info（agent下轮可见）
-POST /subagent/{{id}}\tbody: {{"action": "input", "msg": "..."}}\t开新一轮任务；指定模型加参数llm(数字/名称)
+POST /subagent/{{id}}\tbody: {{"action": "input", "msg": "..."}}\t运行中发送干预，否则开新一轮；新一轮可指定llm(数字/名称)
 POST /subagent/{{id}}\tbody: {{"action": "stop"}}\t中断执行但保留（可继续input/reply）
 GET /chat?last=N\t返回最近N条对话（默认20）
 GET /subagent\t返回 {{"items": [...]}}\t查看所有subagent状态
@@ -705,7 +708,8 @@ def api_subagent_action(sid: str, body: SubagentActionIn):
         return result
     if action in ("input", "reply", "append", "message", "msg"):
         result = pool.input_subagent(sid, body.msg, body.llm)
-        result["instruction"] = INSTR_DISPATCHED
+        if "error" not in result and "delivery" not in result:
+            result.update(delivery="new_turn_submitted", instruction=INSTR_DISPATCHED)
         return result
     if action in ("abort", "stop"):
         s.agent.abort()

@@ -1,5 +1,8 @@
 """Optional P2P phone pairing plug-in for hub.py."""
 import asyncio
+import hashlib
+import re
+import tempfile
 import os
 import socket
 from contextlib import asynccontextmanager
@@ -8,7 +11,7 @@ from pathlib import Path
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from p2p_ws_client import (
-    Group, HTTPExporter, HubUnion, connect_saved, create_code, load_room,
+    Group, HTTPExporter, HubUnion, connect_code, connect_saved, create_code, load_room,
     retry_forever, save_room,
 )
 
@@ -119,13 +122,58 @@ document.querySelector('#state').textContent=s.status+(s.error?' : '+s.error:'')
 if(s.status!=='connected')setTimeout(poll,1000)}catch(e){document.querySelector('#state').textContent=e}}
 poll();</script>''', media_type="text/html")
 
+    # Desktop joins additional rooms as a customer; it never exports local sessions there.
+    additions = rooms.with_name(rooms.name + ".desktop")
+    extra = {}
+    pairing = asyncio.Lock()
+
+    async def refuse_incoming(ws, peer):
+        await ws.close()
+
+    def join_saved(record):
+        room = record["room"]
+        primary = state["group"]
+        if room in extra or (primary and primary.room == room):
+            return
+        group = Group(record["signal_url"], room, "desktop:" + member[4:],
+                      refuse_incoming, union.use, auto=("hub:",))
+        extra[room] = (group, asyncio.create_task(group.run()))
+
+    @app.post("/p2p/api/pair")
+    async def claim(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        code = body.get("code") if isinstance(body, dict) else None
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{9}", code):
+            return JSONResponse({"error": "invalid_code"}, status_code=400)
+        if pairing.locked():
+            return JSONResponse({"error": "busy"}, status_code=409)
+        async with pairing:
+            # connect_code writes before the handshake. Stage in isolation; never
+            # replace a good pairing on a bad code or a failed connection.
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp) / "room.json"
+                try:
+                    ws = await asyncio.wait_for(connect_code(signal, code, rooms_file=stage,
+                                                direct_timeout=10, peer_timeout=15), timeout=50)
+                    await ws.close()
+                except (ConnectionError, OSError, TimeoutError, ValueError):
+                    return JSONResponse({"error": "pair_failed"}, status_code=422)
+                record = load_room(path=stage)
+                dest = additions / (hashlib.sha256(record["room"].encode()).hexdigest() + ".json")
+                save_room(record["signal_url"], record["room"], path=dest)
+                join_saved(record)
+                return {"ok": True}
+
     @app.api_route("/p2p/api/{path:path}", methods=["GET", "POST"])
     async def p2p_api(request: Request, path: str):
         """组内其他 hub 的并集 API(会话名 name@hub)，用法同 /api/。首次调用才连接。"""
         group = state["group"]
-        if not group:
+        if not group and not extra:
             return JSONResponse({"error": "not paired"}, status_code=404)
-        if not group.auto:
+        if group and not group.auto:
             group.auto = ("hub:",)
             group._sync(group.members)
             for _ in range(100):
@@ -159,12 +207,18 @@ poll();</script>''', media_type="text/html")
                 pass  # Unpaired hubs remain available for /pair.
             else:
                 start_group()
+            for dest in additions.glob("*.json"):
+                join_saved(load_room(path=dest))
             yield
         finally:
             group = state["group"]
             links = [*group._out.values(), *group._in.values()] if group else []
             tasks = [t for t in [state["task"], state["legacy"],
                                  *state.get("group_tasks", [])] if t is not None]
+            for added, task in extra.values():
+                links.extend([*added._out.values(), *added._in.values()])
+                tasks.append(task)
+            extra.clear()
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)

@@ -447,6 +447,34 @@ function RemoteThread({runtime,params,lang}) {
 function RemotePage(props){ return props.runtime.h(RemoteThread,{...props,key:JSON.stringify([props.params.scope,props.params.name])}); }
 
 const pages = {remoteHub:RemotePage};
+function PairHub({runtime:{h, Fragment, Modal, Input, useState, useRef}, lang}) {
+  const en = lang === 'en', title = en ? 'Pair remote Hub' : '配对远程 Hub';
+  const [open, show] = useState(false), [value, set] = useState(''), [msg, message] = useState('');
+  const [busy, wait] = useState(false), [done, finish] = useState(false), lock = useRef(false);
+  const code = value.replace(/[\s-]/g, ''), valid = /^[0-9]{9}$/.test(code);
+  function close() { if (!lock.current) { show(false); set(''); message(''); finish(false); } }
+  async function submit() {
+    if (done) return close();
+    if (!valid || lock.current) return;
+    lock.current = true; wait(true); message('');
+    try {
+      const reply = await hubPost('pair', {code});
+      if (reply.ok) { set(''); finish(true); message(en ? 'Paired. Online sessions will appear in the sidebar.' : '配对成功。远端会话上线后会显示在侧栏。'); }
+      else if (reply.error === 'pair_failed') message(en ? 'Could not pair. Check the remote Hub and request a fresh code.' : '配对失败。请确认远端 Hub 在线，并获取新的配对码。');
+      else if (reply.error === 'busy') message(en ? 'Another pairing is in progress.' : '已有配对正在进行，请稍后再试。');
+      else throw Error();
+    } catch { message(en ? 'Pairing service unavailable. Restart the desktop bridge and Hub.' : '配对服务不可用，请检查桌面桥接和本机 Hub 是否已更新并启动。'); }
+    finally { lock.current = false; wait(false); }
+  }
+  return h(Fragment,null,h('button',{type:'button',className:'ga-settings-btn',title,'aria-label':title,onClick:()=>show(true)},
+    h('svg',{width:16,height:16,viewBox:'0 0 24 24',fill:'none',stroke:'currentColor',strokeWidth:2,strokeLinecap:'round','aria-hidden':true},
+      h('path',{d:'M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2'}) )),
+    h(Modal,{title,visible:open,width:380,onCancel:close,onOk:submit,confirmLoading:busy,
+      okButtonProps:{disabled:!done && !valid},okText:done?(en?'Done':'完成'):(en?'Pair':'配对'),cancelText:en?'Cancel':'取消'},
+      !done && h('label',null,en?'Enter the one-time 9-digit code shown on the remote Hub.':'请输入远端 Hub 显示的 9 位一次性配对码。',
+        h(Input,{autoFocus:true,value,disabled:busy,inputMode:'numeric',placeholder:'123 456 789',maxLength:16,onChange:set,onEnterPress:submit})),
+      msg && h('p',{role:'status'},msg)));
+}
 function Sidebar({ runtime, actions, state, t, lang }) {
   const { h, useState, Codicon, Input, IconSearchStroked } = runtime;
   const { activePage, sessions, activeSessionId, runningSessions } = state;
@@ -508,7 +536,7 @@ function Sidebar({ runtime, actions, state, t, lang }) {
       "aria-label": t("foot.settings")
     },
     h(Codicon, { name: "settings-gear", size: "1rem" })
-  )));
+  ), h(PairHub,{runtime,lang})));
 }
 export {
   Sidebar,

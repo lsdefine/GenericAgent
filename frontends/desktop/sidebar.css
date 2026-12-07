@@ -424,9 +424,9 @@
   padding: 2px 10px 2px;
   border-top: 1px solid transparent;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   align-items: flex-start;
-  gap: 0;
+  gap: 4px;
 }
 
 .ga-settings-btn {

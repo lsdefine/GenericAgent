@@ -90,6 +90,22 @@ class RemoteDirectory:
             raise web.HTTPServiceUnavailable(text='Remote session unavailable') from None
         return web.json_response(data)
 
+    async def pair(self, request):
+        if request.content_type != 'application/json': raise web.HTTPUnsupportedMediaType()
+        try: body = await request.json()
+        except ValueError: body = None
+        code = body.get('code') if isinstance(body, dict) else None
+        if not isinstance(code, str) or not (len(code) == 9 and code.isascii() and code.isdigit()):
+            return web.json_response({'error':'invalid_code'}, status=400)
+        try:
+            reply = await self._request('POST', 'pair', json={'code':code}, timeout=ClientTimeout(total=60))
+        except Exception:
+            reply = {}
+        if isinstance(reply, dict) and reply.get('ok') is True:
+            return web.json_response({'ok':True})
+        error = reply.get('error') if isinstance(reply, dict) else None
+        return web.json_response({'error': error if error in ('busy','pair_failed') else 'unavailable'}, status=409)
+
     async def models(self, request):
         name = request.query.get('name', '')
         if not valid_peer_name(name): raise web.HTTPBadRequest()
@@ -148,6 +164,7 @@ class RemoteDirectory:
 
 def install(app, root):
     view = RemoteDirectory(root)
+    app.router.add_post('/remote-hub/pair', view.pair)
     app.router.add_get('/remote-hub/sessions', view.directory)
     app.router.add_get('/remote-hub/messages', view.history)
     app.router.add_get('/remote-hub/step', view.history)

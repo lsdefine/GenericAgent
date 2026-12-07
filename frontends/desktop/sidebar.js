@@ -471,7 +471,7 @@ function PairHub({runtime:{h, Fragment, Modal, Input, useState, useRef}, lang}) 
       h('path',{d:'M10 13a4 4 0 0 0 6 0l4-4a4 4 0 0 0-6-6l-2 2 M14 11a4 4 0 0 0-6 0l-4 4a4 4 0 0 0 6 6l2-2'}) )),
     h(Modal,{title,visible:open,width:380,onCancel:close,onOk:submit,confirmLoading:busy,
       okButtonProps:{disabled:!done && !valid},okText:done?(en?'Done':'完成'):(en?'Pair':'配对'),cancelText:en?'Cancel':'取消'},
-      !done && h('label',null,en?'Enter the one-time 9-digit code shown on the remote Hub.':'请输入远端 Hub 显示的 9 位一次性配对码。',
+      !done && h('label',null,en?'Enter the remote Hub’s 9-digit code. Pairing successfully replaces your current pairing.':'请输入远端 Hub 的 9 位一次性配对码。配对成功后会替换当前配对。',
         h(Input,{autoFocus:true,value,disabled:busy,inputMode:'numeric',placeholder:'123 456 789',maxLength:16,onChange:set,onEnterPress:submit})),
       msg && h('p',{role:'status'},msg)));
 }

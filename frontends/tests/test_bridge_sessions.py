@@ -1232,6 +1232,25 @@ class TestSharedServices:
         sm.stop_all_extras()
         assert not sm.running_managed_ids()
 
+    def test_explicit_close_of_local_scheduler(self, manager, tmp_path, monkeypatch):
+        from unittest.mock import Mock
+        sid = 'reflect/scheduler.py'
+        sm = TestManagedServiceOwnership.service_manager(tmp_path)
+        sm._catalog[sid] = {'id': sid, 'shared': True, 'singleton_port': 45762}
+        proc = Mock(returncode=None)
+        proc.poll.side_effect = lambda: proc.returncode
+        proc.terminate.side_effect = lambda: setattr(proc, 'returncode', 0)
+        sm.procs[sid] = proc
+        monkeypatch.setattr(_mod, 'manager', manager)
+        monkeypatch.setattr(_mod, '_shared_service_alive', lambda svc: proc.poll() is None)
+        assert sm._managed_state(sid)['canStop']
+        sm.stop_all_extras()
+        proc.terminate.assert_not_called()
+        result = sm.stop_service(sid)
+        assert result['ok'] and not result['service']['running']
+        assert not result['service']['canStop']
+        proc.terminate.assert_called_once()
+
     def test_singleton_probe_does_not_fill_accept_backlog(self):
         import socket
         with socket.socket() as listener:

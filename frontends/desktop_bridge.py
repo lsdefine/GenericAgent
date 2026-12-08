@@ -1780,6 +1780,9 @@ class ServiceManager:
         item["memMb"] = _mem_mb(item.get("pid"))
         item["cpuPct"] = _cpu_pct(item.get("pid"))
         item["managed"] = not self._catalog[sid].get("shared", False)
+        if sid == "reflect/scheduler.py":
+            proc = self.procs.get(sid)
+            item["canStop"] = proc is not None and proc.poll() is None
         item["canStart"] = True
         return item
 
@@ -1871,7 +1874,7 @@ class ServiceManager:
                 else:
                     kw["start_new_session"] = True
                 proc = subprocess.Popen(svc["cmd"], **kw)
-                self.procs[sid] = proc  # Observe this launch only; never terminate it.
+                self.procs[sid] = proc  # Keep the handle for an explicit scheduler stop.
             deadline = time.monotonic() + 10
             while not _shared_service_alive(svc) and time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -1935,10 +1938,12 @@ class ServiceManager:
         with self.lock:
             if sid not in self._catalog:
                 raise KeyError(sid)
-            if self._catalog[sid].get("shared"):
+            proc = self.procs.get(sid)
+            if self._catalog[sid].get("shared") and not (
+                sid == "reflect/scheduler.py" and proc is not None and proc.poll() is None
+            ):
                 return {"ok": False, "error": "not_owned", "service": self._managed_state(sid)}
             self._stopping.add(sid)
-            proc = self.procs.get(sid)
             stop_error = ""
             if proc and proc.poll() is None:
                 try:

@@ -169,8 +169,8 @@ LLM_PROVIDERS = [
     },
     {
         'id': 'minimax',
-        'name': 'MiniMax M3.1 Flash / M3',
-        'desc': 'MiniMax M3.1 Flash and M3 with Messages or Chat Completions',
+        'name': 'MiniMax (双协议)',
+        'desc': 'MiniMax M3.1 Flash, M4 and M3 with Messages or Chat Completions',
         'type': 'native_claude',
         'template': {
             'name': 'minimax', 'apikey': 'eyJh...<your-minimax-key>',
@@ -178,7 +178,7 @@ LLM_PROVIDERS = [
             'model': 'MiniMax-M3.1-Flash', 'max_retries': 3, 'type': 'native_claude',
         },
         'key_hint': '在 https://platform.minimaxi.com/user-center/basic-information 获取',
-        'model_choices': ['MiniMax-M3.1-Flash', 'MiniMax-M3'],
+        'model_choices': ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3'],
         'extra_fields': [
             {
                 'key': '_protocol', 'label': '选择 API 协议',

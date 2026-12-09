@@ -20,7 +20,7 @@ def load_module(name, path):
 wizard = load_module('minimax_wizard', ROOT / 'assets/configure_mykey.py')
 llmcore = load_module('minimax_llmcore', ROOT / 'llmcore.py')
 PROVIDER = next(p for p in wizard.LLM_PROVIDERS if p['id'] == 'minimax')
-MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M3']
+MODELS = ['MiniMax-M3.1-Flash', 'MiniMax-M4', 'MiniMax-M3']
 
 
 @pytest.mark.parametrize('protocol', ['native_claude', 'native_oai'])
@@ -122,7 +122,7 @@ def test_serialized_requests_preserve_configuration(monkeypatch, protocol, regio
             for block in message['content']: block.pop('cache_control', None)
         assert payload['messages'] == messages
         assert payload.get('thinking') == ({'type': 'adaptive'} if effort else None)
-        expected = 'max' if effort == 'xhigh' and model != MODELS[0] else effort
+        expected = 'max' if effort == 'xhigh' and model not in ('MiniMax-M3.1-Flash', 'MiniMax-M4') else effort
         assert payload.get('output_config') == ({'effort': expected} if effort else None)
     else:
         assert url == cfg['apibase'] + '/chat/completions'

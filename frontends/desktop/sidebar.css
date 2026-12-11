@@ -456,7 +456,7 @@
 .ga-remote-machine-row .ga-remote-machine { flex:1; min-width:0; }
 .ga-remote-add { border:0; border-radius:4px; background:transparent; color:var(--ui-text-tertiary); font-size:1rem; cursor:pointer; min-width:26px; }
 .ga-remote-add:hover { color:var(--foreground); }
-.ga-remote-add:disabled { opacity:.5; cursor:wait; }
+.ga-remote-add:disabled { opacity:.5; }
 .ga-remote-machine { display:flex; align-items:center; gap:6px; width:100%; padding:6px 8px; border:0; background:transparent; color:var(--ui-text-tertiary); font:inherit; font-size:0.72rem; text-align:start; cursor:pointer; }
 .ga-remote-machine span:last-child { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ga-remote-machine:hover { color:var(--foreground); }

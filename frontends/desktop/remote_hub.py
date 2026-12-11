@@ -73,15 +73,12 @@ class RemoteDirectory:
         hub = body.get('hub') if isinstance(body, dict) else None
         if not valid_peer_name(hub) or hub == self.me: raise web.HTTPBadRequest()
         try:
-            if hub not in await self.online(): return web.json_response({'error':'offline'}, status=409)
             reply = await self._request('POST', 'sessions', json={'hub':hub})
         except Exception:
-            reply = None
-        name = reply.get('name') if isinstance(reply, dict) else None
-        if not (valid_peer_name(name) and name.rpartition('@')[0] and name.rpartition('@')[2] == hub
-                and reply.get('ok') and reply.get('hub') == hub):
-            return web.json_response({'error':'delivery_unknown'}, status=502)
-        return web.json_response({'ok':True, 'name':name})
+            return web.json_response({'error':'Hub unavailable'}, status=502)
+        if not isinstance(reply, dict) or reply.get('error'):
+            return web.json_response({'error':(reply or {}).get('error') if isinstance(reply,dict) else 'Invalid Hub response'}, status=502)
+        return web.json_response({'ok':True})
 
     async def history(self, request):
         q = request.query

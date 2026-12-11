@@ -31,12 +31,11 @@ class RemoteHubTests(unittest.IsolatedAsyncioTestCase):
         directory = json.loads((await d.directory(None)).text)
         self.assertEqual((directory['hubs'], directory['rows']), (['A','B'], []))
         req = SimpleNamespace(content_type='application/json', json=AsyncMock(return_value={'hub':'A'}))
-        d._request = AsyncMock(return_value={'ok':1, 'name':'phone-12@A', 'hub':'A'})
-        self.assertEqual(json.loads((await d.create_session(req)).text), {'ok':True, 'name':'phone-12@A'})
+        d._request = AsyncMock(return_value={'ok':1})
+        self.assertEqual(json.loads((await d.create_session(req)).text), {'ok':True})
         d._request.assert_awaited_once_with('POST','sessions',json={'hub':'A'})
-        d._request.return_value = {'ok':1, 'name':'phone-12@B', 'hub':'B'}
+        d._request.return_value = {'error':'no hub online'}
         self.assertEqual((await d.create_session(req)).status, 502)
-        self.assertEqual((await d.create_session(req)).status, 409)
         req.json.return_value = {'hub': d.me}
         with self.assertRaises(web.HTTPBadRequest): await d.create_session(req)
         self.assertEqual(d._request.await_count, 2)

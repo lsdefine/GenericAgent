@@ -143,6 +143,21 @@ function remoteIcon(h, kind) {
   return h('svg',{width:size,height:size,viewBox:'0 0 16 16',fill:'none',stroke:'currentColor',strokeWidth:1.5,
     strokeLinecap:'round',strokeLinejoin:'round','aria-hidden':true,focusable:false,style:{flexShrink:0}}, h('path',{d:path}));
 }
+function RemoteRow({runtime, en, r, active, open, closed}) {
+  const {h, useState, Dropdown, Modal, Codicon} = runtime;
+  const [menuOpen, setMenuOpen] = useState(false), label = en ? 'Close session' : '关闭会话';
+  const menu = h(Dropdown.Menu, {className:'ga-session-menu'},
+    h(Dropdown.Item, {type:'danger', onClick:() => { setMenuOpen(false); setTimeout(() => Modal.confirm({
+      title:label, okType:'danger',
+      content:en ? 'The remote session will exit and any running task will be aborted.' : '远端会话将退出，正在运行的任务会被中止。',
+      onOk:async () => { const x = await hubPost('put',{name:r.name,text:'/exit',ikey:'exit-'+Date.now()}); if (!x.ok) console.warn('Remote close failed:', x.error); closed(); }
+    }), 0); }}, h(Codicon,{name:'trash',size:'0.875rem'}), h('span',null,label)));
+  return h('div',{title:r.name,className:'ga-session-item'+(active?' active':''),onClick:menuOpen?undefined:open},
+    h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)),
+    (r.caps||[]).includes('put') && h('span',{className:`ga-session-actions${menuOpen?' menu-open':''}`,onClick:e=>e.stopPropagation(),onMouseDown:e=>e.stopPropagation()},
+      h(Dropdown,{trigger:'click',position:'bottomRight',visible:menuOpen,onVisibleChange:setMenuOpen,render:menu},
+        h('button',{type:'button',className:'ga-session-actions-btn','aria-label':'Session actions',onClick:e=>e.stopPropagation()},h(Codicon,{name:'kebab-vertical',size:'0.875rem'})))));
+}
 function RemoteList({runtime, actions, state, search, lang}) {
   const {h, useState} = runtime;
   const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true), [folded,fold]=useState({});
@@ -170,9 +185,7 @@ function RemoteList({runtime, actions, state, search, lang}) {
   return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
     (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('div',{className:'ga-remote-machine-row'},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub]||!!search,onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},remoteIcon(h,folded[hub]&&!search?'right':'down'),remoteIcon(h,'monitor'),h('span',{title:hub},hub)),
       h('button',{type:'button',className:'ga-remote-add',disabled:!!creating,title:(en?`New session on ${hub}`:`在 ${hub} 新建会话`),'aria-label':en?`New session on ${hub}`:`在 ${hub} 新建会话`,onClick:()=>create(hub)},'+')),
-      (!folded[hub]||search) && peers.map(r=>h('button',{
-      key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
-      onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));
+      (!folded[hub]||search) && peers.map(r=>h(RemoteRow,{key:r.name,runtime,en,r,active:state.activePage==='external'&&state.externalPage?.params?.name===r.name,open:()=>actions.openPage('remoteHub',{...r,scope:result.scope}),closed:()=>{fastUntil.current=Date.now()+20000;refresh(n=>n+1);}})))));
 }
 const cachePrefix='ga.remoteHub.v1:';
 function readSnapshot(key) {

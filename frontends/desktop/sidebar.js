@@ -147,17 +147,16 @@ function RemoteList({runtime, actions, state, search, lang}) {
   const {h, useState} = runtime;
   const [result, setResult] = useState({rows:[]}), [open,setOpen] = useState(true), [folded,fold]=useState({});
   const en = lang === 'en', lock = runtime.useRef(false), fastUntil = runtime.useRef(0);
-  const [creating,setCreating] = useState(''), [notice,setNotice] = useState(null), [rev,refresh] = useState(0);
+  const [creating,setCreating] = useState(''), [rev,refresh] = useState(0);
   async function create(hub) {
     if (lock.current) return;
-    lock.current = true; setCreating(hub); setNotice(null);
+    lock.current = true; setCreating(hub);
     try {
       const r = await hubPost('sessions',{hub});
       if (!r.ok) throw new Error(r.error);
       fold(f=>({...f,[hub]:false})); fastUntil.current = Date.now()+20000;
-      setNotice({hub,text:en?'Starting session…':'正在启动会话…'});
     } catch (e) {
-      setNotice({hub,text:e.message});
+      console.warn('Remote Hub create failed:', e.message);
     } finally { lock.current=false; setCreating(''); refresh(n=>n+1); }
   }
   useVisiblePoll(runtime, async signal => {
@@ -170,8 +169,8 @@ function RemoteList({runtime, actions, state, search, lang}) {
   if (!groups.size) return null;
   return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
     (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('div',{className:'ga-remote-machine-row'},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub]||!!search,onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},remoteIcon(h,folded[hub]&&!search?'right':'down'),remoteIcon(h,'monitor'),h('span',{title:hub},hub)),
-      h('button',{type:'button',className:'ga-remote-add',disabled:!!creating,title:(en?`New session on ${hub}`:`在 ${hub} 新建会话`),'aria-label':en?`New session on ${hub}`:`在 ${hub} 新建会话`,onClick:()=>create(hub)},creating===hub?'…':'+')),
-      notice?.hub===hub && h('small',{role:'status'},notice.text), (!folded[hub]||search) && peers.map(r=>h('button',{
+      h('button',{type:'button',className:'ga-remote-add',disabled:!!creating,title:(en?`New session on ${hub}`:`在 ${hub} 新建会话`),'aria-label':en?`New session on ${hub}`:`在 ${hub} 新建会话`,onClick:()=>create(hub)},'+')),
+      (!folded[hub]||search) && peers.map(r=>h('button',{
       key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
       onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));
 }

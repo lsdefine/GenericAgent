@@ -22,7 +22,7 @@ class RemoteDirectory:
         self.port = int(os.getenv('GA_HUB_WEB_PORT') or int(os.getenv('GA_HUB_PORT', '19736')) + 1)
         self.me = os.getenv('GA_P2P_MEMBER', f'{socket.gethostname()}-{self.port}')
         self.scope = hashlib.sha256(f'{self.root.resolve()}:{self.port}:{self.me}'.encode()).hexdigest()[:24]
-        self.names = set()
+        self.names, self.hubs = set(), set()
         self.rows, self.psig = [], ''
 
     async def get(self, path, **params):
@@ -53,6 +53,7 @@ class RemoteDirectory:
                 self.rows, self.psig = [], ''
         except Exception:
             hubs = set()
+        self.hubs = hubs
         rows = {}
         for row in self.rows:
             name = row['name']; base, sep, hub = name.rpartition('@')
@@ -63,7 +64,24 @@ class RemoteDirectory:
 
     async def directory(self, request):
         rows = await self.inventory()
-        return web.json_response({'scope': self.scope, 'rows': list(rows.values())})
+        return web.json_response({'scope': self.scope, 'hubs': sorted(self.hubs), 'rows': list(rows.values())})
+
+    async def create_session(self, request):
+        if request.content_type != 'application/json': raise web.HTTPUnsupportedMediaType()
+        try: body = await request.json()
+        except ValueError: raise web.HTTPBadRequest() from None
+        hub = body.get('hub') if isinstance(body, dict) else None
+        if not valid_peer_name(hub) or hub == self.me: raise web.HTTPBadRequest()
+        try:
+            if hub not in await self.online(): return web.json_response({'error':'offline'}, status=409)
+            reply = await self._request('POST', 'sessions', json={'hub':hub})
+        except Exception:
+            reply = None
+        name = reply.get('name') if isinstance(reply, dict) else None
+        if not (valid_peer_name(name) and name.rpartition('@')[0] and name.rpartition('@')[2] == hub
+                and reply.get('ok') and reply.get('hub') == hub):
+            return web.json_response({'error':'delivery_unknown'}, status=502)
+        return web.json_response({'ok':True, 'name':name})
 
     async def history(self, request):
         q = request.query
@@ -165,6 +183,7 @@ class RemoteDirectory:
 def install(app, root):
     view = RemoteDirectory(root)
     app.router.add_post('/remote-hub/pair', view.pair)
+    app.router.add_post('/remote-hub/sessions', view.create_session)
     app.router.add_get('/remote-hub/sessions', view.directory)
     app.router.add_get('/remote-hub/messages', view.history)
     app.router.add_get('/remote-hub/step', view.history)

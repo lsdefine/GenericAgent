@@ -115,6 +115,7 @@ async function hubPost(route, body) {
   const response = await fetch(hubBase + route, {
     method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)
   });
+  if (route==='sessions' && [404,405].includes(response.status)) return {error:'bridge_outdated'};
   const reply = await response.json();
   return response.ok && reply?.ok ? reply : {error:reply?.error || 'delivery_unknown'};
 }
@@ -156,7 +157,10 @@ function RemoteList({runtime, actions, state, search, lang}) {
       fold(f=>({...f,[hub]:false})); fastUntil.current = Date.now()+20000;
       setNotice({hub,text:en?`Created ${r.name}`:`已新建 ${r.name}`});
     } catch (e) {
-      setNotice({hub,text:e.message==='offline'?(en?'Hub is offline':'Hub 已离线'):(en?'Creation unconfirmed. Check the list before retrying.':'未确认是否创建，请先查看列表再重试。')});
+      const reason = e.message==='offline' ? (en?'Hub is offline':'Hub 已离线') :
+        e.message==='bridge_outdated' ? (en?'Restart GA Desktop to enable session creation.':'请重启 GA Desktop 以启用新建会话。') :
+        (en?'No creation receipt. Refreshing sessions automatically.':'未收到创建回执，正在自动刷新会话列表。');
+      fastUntil.current=Date.now()+20000; setNotice({hub,text:reason});
     } finally { lock.current=false; setCreating(''); refresh(n=>n+1); }
   }
   useVisiblePoll(runtime, async signal => {
@@ -169,7 +173,7 @@ function RemoteList({runtime, actions, state, search, lang}) {
   if (!groups.size) return null;
   return h('section',{className:'ga-remote-list'},h(SessionSectionHeader,{runtime,label:lang==='en'?'Remote Hub':'远端 Hub',count:rows.length,open,onToggle:setOpen}),
     (open || search) && [...groups].map(([hub,peers])=>h('div',{key:hub},h('div',{className:'ga-remote-machine-row'},h('button',{type:'button',className:'ga-remote-machine','aria-expanded':!folded[hub]||!!search,onClick:()=>fold(f=>({...f,[hub]:!f[hub]}))},remoteIcon(h,folded[hub]&&!search?'right':'down'),remoteIcon(h,'monitor'),h('span',{title:hub},hub)),
-      h('button',{type:'button',className:'ga-remote-add',disabled:!!creating,title:en?`New session on ${hub}`:`在 ${hub} 新建会话`,'aria-label':en?`New session on ${hub}`:`在 ${hub} 新建会话`,onClick:()=>create(hub)},creating===hub?'…':'+')),
+      h('button',{type:'button',className:'ga-remote-add',disabled:!!creating || !Array.isArray(result.hubs),title:!Array.isArray(result.hubs)?(en?'Restart GA Desktop to enable session creation.':'请重启 GA Desktop 以启用新建会话。'):(en?`New session on ${hub}`:`在 ${hub} 新建会话`),'aria-label':en?`New session on ${hub}`:`在 ${hub} 新建会话`,onClick:()=>create(hub)},creating===hub?'…':'+')),
       notice?.hub===hub && h('small',{role:'status'},notice.text), (!folded[hub]||search) && peers.map(r=>h('button',{
       key:r.name,type:'button',title:r.name,className:'ga-session-item'+(state.activePage==='external'&&state.externalPage?.params?.name===r.name?' active':''),
       onClick:()=>actions.openPage('remoteHub',{...r,scope:result.scope})}, h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)))))));

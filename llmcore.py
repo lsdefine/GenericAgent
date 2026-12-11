@@ -152,7 +152,7 @@ def trim_messages_history(history, sess):
         while i < len(post) and post[i].get('role') != 'user': c -= costs[i]; i += 1
         if i < len(post): old = costs[i]; post[i] = _sanitize_leading_user_msg(post[i]); costs[i] = len(json.dumps(post[i], ensure_ascii=False)); c += costs[i] - old
     post = post[i:]
-    if kp and pre:
+    if i and pre:
         m = pre[-1]
         if m.get('role') == 'assistant' and isinstance(m.get('content'), list):
             m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'tool_use')] or [{"type": "text", "text": "..."}]

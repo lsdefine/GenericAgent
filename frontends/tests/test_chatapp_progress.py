@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from chatapp_common import (  # noqa: E402
     AgentChatMixin,
     build_done_text,
+    clean_transcript,
     extract_progress,
     format_elapsed,
     strip_transcript,
@@ -190,3 +191,35 @@ def test_stop_flag_reports_terminated():
     run(chat)
     assert chat.sent[0] == "思考中..."
     assert chat.sent[-1].startswith("⏹️")
+def test_clean_transcript_keeps_attachment_markers():
+    """Telegram collects files from the cleaned text, so markers must survive."""
+    transcript = (
+        "LLM Running (Turn 1) ...\n\n"
+        "报告见附件。\n"
+        "[FILE:C:/tmp/report.pdf]\n"
+        "🛠️ file_write(path='C:/tmp/report.pdf')\n"
+        "\nLLM Running (Turn 2) ...\n\n"
+        "已经写好了。\n"
+    )
+    out = clean_transcript(transcript)
+    assert "LLM Running" not in out and "🛠️" not in out
+    assert "[FILE:C:/tmp/report.pdf]" in out          # 附件标记必须留着
+    assert "报告见附件。" in out and "已经写好了。" in out
+
+
+def test_strip_transcript_drops_attachment_markers():
+    transcript = (
+        "LLM Running (Turn 1) ...\n\n正文。\n[FILE:C:/tmp/report.pdf]\n"
+    )
+    out = strip_transcript(transcript)
+    assert "[FILE:" not in out and "LLM Running" not in out
+    assert out == "正文。"
+
+
+def test_build_done_text_keeps_attachment_markers():
+    transcript = (
+        "LLM Running (Turn 1) ...\n\n附件如下。\n[FILE:C:/tmp/a.png]\n"
+        "🛠️ image_gen(prompt='x')\n\nLLM Running (Turn 2) ...\n\n完成。\n"
+    )
+    body = build_done_text(transcript)
+    assert body == "附件如下。\n\n完成。"

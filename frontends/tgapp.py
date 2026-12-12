@@ -17,6 +17,7 @@ from chatapp_common import (
     HELP_TEXT,
     TELEGRAM_MENU_COMMANDS,
     clean_reply,
+    clean_transcript,
     ensure_single_instance,
     extract_files,
     format_restore,
@@ -528,7 +529,7 @@ class _TelegramStreamSession:
 
     async def _refresh(self, done, send_files):
         summary = _extract_turn_summary(self.raw_text)
-        cleaned = clean_reply(self.raw_text) if self.raw_text.strip() else ""
+        cleaned = clean_transcript(self.raw_text) if self.raw_text.strip() else ""
         self.files = _files_from_text(cleaned)
         body = _inject_turn_summary(_render_file_markers(cleaned), summary)
         if done and not body and self.files:

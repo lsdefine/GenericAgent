@@ -890,12 +890,15 @@ class NativeClaudeSession(BaseSession):
             self.history.append(msg)
             trim_messages_history(self.history, self)
             messages = [{"role": m["role"], "content": list(m["content"])} for m in self.history]
-        content_blocks = None
+        streamed = False
         gen = self.raw_ask(messages)
         try:
-            while True: yield next(gen)
+            while True:
+                chunk = next(gen)
+                streamed = streamed or bool(chunk)
+                yield chunk
         except StopIteration as e: content_blocks = e.value or []
-        if content_blocks and (_injected := _ensure_text_block(content_blocks)): yield _injected
+        if content_blocks and (_injected := _ensure_text_block(content_blocks, streamed)): yield _injected
         if content_blocks and not (len(content_blocks) == 1 and content_blocks[0].get("text", "").startswith("!!!Error:")):
             history_blocks = content_blocks
             if self.omit_thinking: history_blocks = [b for b in content_blocks if b.get("type") != "thinking"]
@@ -971,15 +974,16 @@ def _parse_text_tool_calls(content):
     if tcs: content = re.sub(_xp, "", content, flags=re.DOTALL).strip()
     return tcs, content
 
-def _ensure_text_block(blocks):
-    """If response has thinking but no text block, inject a synthetic summary from thinking's first line."""
+def _ensure_text_block(blocks, streamed=False):
+    """Fill missing text from thinking; return only what still needs to be displayed."""
     if any(b.get("type") == "text" for b in blocks): return None
     th = next((b.get("thinking", "") for b in blocks if b.get("type") == "thinking"), "")
     if not th: return None
     line = th.strip().split('\n', 1)[0]
-    txt = "<summary>" + (line[:60] + '...' if len(line) > 60 else line) + "</summary>"
+    match = re.match(r'<summary>.*?</summary>', line)
+    txt = match[0] if match else "<summary>" + (line[:60] + '...' if len(line) > 60 else line) + "</summary>"
     blocks.insert(1, {"type": "text", "text": txt})
-    return txt
+    return None if match and streamed else txt
 
 def _write_llm_log(label, content, log_path=None, model=''):
     if log_path is False: return

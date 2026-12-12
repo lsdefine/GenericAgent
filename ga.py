@@ -463,9 +463,33 @@ class GenericAgentHandler(BaseHandler):
         #next_prompt += '\n[SYSTEM TIPS] 此函数一般在任务开始或中间时调用，如果任务已成功完成应该是start_long_term_update用于结算长期记忆。\n'
         return StepOutcome({"result": "working key_info updated"}, next_prompt=next_prompt)
 
-    def _retry_or_exit(self, prompt):
+    _LEAK_ARG_RE = re.compile(r'(?m)^[ \t]*(?:invoke|parameter)\s+name\s*=|name\s*=\s*"[A-Za-z_][\w]*"\s+string\s*=')
+    _LEAK_JUNK_RE = re.compile(r'</?[|｜‖]{0,2}(?:DSML|invoke|parameter|tool_calls|function_calls)[^>\n]*>?', re.I)
+
+    def _leak_prose(self, content):
+        '''把"标记已被流式层剥离"的残留正文里能给人看的自然语言捞出来。
+
+        泄漏后的 content 通常剩下参数碎片（`name="script" string="true"` 之类），
+        从第一个参数壳出现处截断，只保留它前面的正文。
+        '''
+        text = content or ''
+        m = self._LEAK_ARG_RE.search(text)
+        if m: text = text[:m.start()]
+        text = self._LEAK_JUNK_RE.sub('', text)
+        lines = [l for l in text.splitlines() if l.strip() and '="' not in l]
+        text = '\n'.join(lines).strip()
+        return text if len(text) >= 8 else ''
+
+    def _leak_finalize(self, prose=''):
+        '''泄漏收尾：不再重试，直接结束本轮 agent loop（有正文就把正文交出去）。'''
+        from types import SimpleNamespace
+        text = (prose or '').strip()
+        return StepOutcome(SimpleNamespace(content=text, thinking='', tool_calls=[], dsml_leak=True),
+                           next_prompt=None)
+
+    def _retry_or_exit(self, prompt, fallback_text=None):
         self._empty_ct = getattr(self, '_empty_ct', 0) + 1
-        if self._empty_ct >= 3: return StepOutcome({}, should_exit=True)
+        if self._empty_ct >= 3: return self._leak_finalize(fallback_text)
         return StepOutcome({}, next_prompt=prompt)
 
     def _rewind_leaked_turn(self, response):
@@ -501,9 +525,16 @@ class GenericAgentHandler(BaseHandler):
             # 模型把工具调用写成了 DSML 标记文本(多种变体/跨 chunk 泄漏)，本回合其实没真正调用工具。
             # 必须把这条 assistant 消息从历史里退回：标记虽被剥离，参数正文残留会被模型当成
             # 自己的上轮输出继续模仿（朊病毒式自感染），不清掉重试多少次都还是同一形状。
-            yield "[Warn] DSML tool-call markup leaked into content, no real tool call. Rewinding the polluted turn. Retrying...\n"
+            _prose = self._leak_prose(content)
             self._rewind_leaked_turn(response)
-            return self._retry_or_exit("[ERROR] Your tool call leaked as raw DSML markup text instead of a real tool call. Regenerate this turn and call the tool normally.")
+            self._leak_ct = getattr(self, '_leak_ct', 0) + 1
+            if self._leak_ct >= 2:
+                # 第二次再泄漏就别再耗轮次了：直接结束本轮，把已经生成的正文交给用户
+                yield "[Warn] DSML markup leaked again; ending this turn and returning whatever text we have.\n"
+                return self._leak_finalize(_prose)
+            self._empty_ct = 0  # 泄漏不算"空响应"，两者不共用配额
+            yield "[Warn] DSML tool-call markup leaked into content, no real tool call. Rewinding the polluted turn. Retrying...\n"
+            return self._retry_or_exit("[ERROR] Your tool call leaked as raw DSML markup text instead of a real tool call. Regenerate this turn and call the tool normally.", fallback_text=_prose)
         
         # 模型把工具调用写成了文本 XML（完整 <code_run>…</code_run> 或截断的 <code_run">），
         # 本回合其实没有 tool_call（#837 复发）。完整的已由 agent_runner_loop 自动执行，
@@ -529,8 +560,13 @@ class GenericAgentHandler(BaseHandler):
                     return self._retry_or_exit("[ERROR] Text-channel tool call failed to execute. Regenerate using a real tool call.")
             return StepOutcome(None, next_prompt="文本通道的工具调用已执行，请基于结果继续任务。")
         if _partial:
+            _prose = self._leak_prose(content)
+            self._leak_ct = getattr(self, '_leak_ct', 0) + 1
+            if self._leak_ct >= 2:
+                yield "[Warn] Truncated tool-call markup again; ending this turn.\n"
+                return self._leak_finalize(_prose)
             yield "[Warn] 工具调用被写成未闭合的文本标记，重试一次。\n"
-            return self._retry_or_exit("[ERROR] Your tool call was emitted as truncated markup text (e.g. <code_run\">) instead of a real tool call. Regenerate this turn and call the tool normally.")
+            return self._retry_or_exit("[ERROR] Your tool call was emitted as truncated markup text (e.g. <code_run\">) instead of a real tool call. Regenerate this turn and call the tool normally.", fallback_text=_prose)
         # 2. 检测"包含较大代码块但未调用工具"的情况
         # 关键特征：恰好1个大代码块 + 代码块直接结尾（后面只有空白）
         code_block_pattern = r"```[a-zA-Z0-9_]*\n[\s\S]{50,}?```"

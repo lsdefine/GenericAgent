@@ -6,7 +6,92 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from chatapp_common import AgentChatMixin, extract_progress, format_elapsed  # noqa: E402
+from chatapp_common import (  # noqa: E402
+    AgentChatMixin,
+    build_done_text,
+    extract_progress,
+    format_elapsed,
+    strip_transcript,
+)
+
+
+# --------------------------------------------------------------------------- #
+# helper level
+# --------------------------------------------------------------------------- #
+def test_extract_progress_returns_newest_summary():
+    transcript = (
+        "LLM Running (Turn 1) ...\n<summary>读代码</summary>\n"
+        "LLM Running (Turn 2) ...\n<summary>\n  跑   测试\n</summary>\n"
+    )
+    assert extract_progress(transcript) == "跑 测试"
+
+
+def test_extract_progress_truncates_and_handles_absence():
+    assert extract_progress("没有摘要") == ""
+    long = "<summary>" + "x" * 400 + "</summary>"
+    assert len(extract_progress(long, limit=50)) == 50
+
+
+def test_format_elapsed():
+    assert format_elapsed(0) == "0s"
+    assert format_elapsed(-5) == "0s"
+    assert format_elapsed(42) == "42s"
+    assert format_elapsed(75) == "1m15s"
+    assert format_elapsed(3600) == "60m00s"
+
+
+# --------------------------------------------------------------------------- #
+# transcript cleanup
+# --------------------------------------------------------------------------- #
+def test_strip_transcript_drops_turn_markers_only():
+    raw = "LLM Running (Turn 1) ...\n\n答案在这里。\n\nLLM Running (Turn 2) ...\n"
+    assert strip_transcript(raw) == "答案在这里。"
+
+
+def test_strip_transcript_drops_tool_echo_blocks():
+    raw = (
+        "LLM Running (Turn 1) ...\n"
+        "🛠️ code_run\n"
+        "✅ STDOUT: ok\n"
+        "\n"
+        "<summary>跑了一次脚本</summary>\n"
+        "LLM Running (Turn 2) ...\n"
+        "结论：通过。\n"
+    )
+    assert strip_transcript(raw) == "结论：通过。"
+
+
+def test_strip_transcript_drops_leaked_raw_tool_call():
+    raw = (
+        "LLM Running (Turn 1) ...\n"
+        '<code_run script="true">import subprocess, os\n'
+        "print(1)\n"
+        "LLM Running (Turn 2) ...\n"
+        "好的，我来解释一下。\n"
+    )
+    assert strip_transcript(raw) == "好的，我来解释一下。"
+
+
+def test_strip_transcript_keeps_markdown_and_code_fences():
+    raw = (
+        "LLM Running (Turn 3) ...\n"
+        "## 结论\n\n"
+        "```python\nprint('<summary>不是标记</summary>')\n```\n"
+        "完毕。\n"
+    )
+    body = strip_transcript(raw)
+    assert body.startswith("## 结论")
+    assert "print(" in body and "完毕。" in body
+
+
+def test_build_done_text_keeps_file_list_and_drops_noise(tmp_path):
+    f = tmp_path / "report.md"
+    f.write_text("x", encoding="utf-8")
+    raw = f"LLM Running (Turn 1) ...\n正文\n[FILE:{f}]\n"
+    body = build_done_text(raw)
+    assert "LLM Running" not in body
+    assert "正文" in body
+    assert f"生成文件: {f}" in body
 
 
 # --------------------------------------------------------------------------- #
@@ -49,7 +134,7 @@ def test_run_agent_forwards_steps_then_final_answer():
         {"next": "<summary>读文件</summary>"},
         {"next": "<summary>读文件</summary>"},          # 同一步骤不重复推
         {"next": "<summary>跑测试</summary>"},
-        {"done": "最终答复\n"},
+        {"done": "LLM Running (Turn 1) ...\n\n最终答复\n"},
     ])
     chat = FakeChat(agent)
     run(chat)

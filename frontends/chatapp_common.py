@@ -72,6 +72,29 @@ def format_elapsed(seconds):
     return f"{seconds // 60}m{seconds % 60:02d}s"
 
 
+TURN_MARK_RE = re.compile(r"^[ \t]*\**LLM Running \(Turn \d+\) \.\.\.\**[ \t]*$", re.M)
+TOOL_RUN_RE = re.compile(r"^[ \t]*\U0001f6e0\ufe0f[^\n]*(?:\n(?![ \t]*(?:\**LLM Running|<summary>|\Z)).*)*", re.M)
+LEAKED_TOOLS = ("code_run", "code_exec", "shell", "file_read", "file_write", "file_patch",
+                "web_scan", "web_execute_js", "vision", "asr", "image_gen", "ask_user",
+                "update_working_checkpoint", "start_long_term_update", "ssh_connect", "ssh_execute")
+LEAKED_CALL_RE = re.compile(r"^[ \t]*<(" + "|".join(LEAKED_TOOLS) + r")\b.*?(?=^[ \t]*(?:\**LLM Running|<summary>|\Z)|</\1>)",
+                            re.M | re.S)
+
+
+def strip_transcript(text):
+    """Reduce a finished streaming transcript to the assistant's actual answer.
+
+    流式过程里的 ``LLM Running (Turn N) ...`` 分隔行、``🛠️`` 工具回显、以及模型
+    误写进正文的裸工具调用（``<code_run ...>`` 等）只对调试有用；用户拿到最终
+    答复时看到它们只是刷屏，因此在这里统一丢掉。
+    """
+    text = text or ""
+    text = TOOL_RUN_RE.sub("", text)
+    text = LEAKED_CALL_RE.sub("", text)   # 必须早于 turn 标记：标记是裸调用的结束边界
+    text = TURN_MARK_RE.sub("", text)
+    return strip_files(clean_reply(text)).strip()
+
+
 def extract_files(text):
     return re.findall(r"\[FILE:([^\]]+)\]", text or "")
 
@@ -218,7 +241,7 @@ def format_restore():
 
 def build_done_text(raw_text):
     files = [p for p in extract_files(raw_text) if os.path.exists(p)]
-    body = strip_files(clean_reply(raw_text))
+    body = strip_transcript(raw_text)
     if files:
         body = (body + "\n\n" if body else "") + "\n".join(f"生成文件: {p}" for p in files)
     return body or "..."

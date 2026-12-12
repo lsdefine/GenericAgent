@@ -11,6 +11,7 @@ from agentmain import GeneraticAgent
 from chatapp_common import (
     AgentChatMixin, build_done_text, ensure_single_instance, extract_files,
     public_access, redirect_log, require_runtime, split_text, strip_files, clean_reply,
+    strip_transcript, extract_progress,
     HELP_TEXT, format_restore,
     _handle_continue_frontend, _reset_conversation,
 )
@@ -37,24 +38,15 @@ os.makedirs(MEDIA_DIR, exist_ok=True)
 
 
 def _strip_discord_transcript(text):
-    """Hide LLM/tool transcript noise while preserving the final natural reply."""
-    text = text or ""
-    text = re.sub(r"^\s*\*?\*?LLM Running \(Turn \d+\) \.\.\.\*?\*?\s*$", "", text, flags=re.M)
-    text = re.sub(r"^\s*🛠️\s+.*?(?=^\s*(?:\*?\*?LLM Running|<summary>|$))", "", text, flags=re.M | re.DOTALL)
-    text = re.sub(r"^\s*(?:✅|❌|ERR|STDOUT|PAT\b|RC\b).*?$", "", text, flags=re.M)
-    text = re.sub(r"<tool_use>.*?</tool_use>", "", text, flags=re.DOTALL)
-    text = clean_reply(text)
-    return strip_files(text).strip()
+    """Discord 侧沿用的旧名，实际清洗逻辑已统一到 chatapp_common.strip_transcript。"""
+    return strip_transcript(text)
 
 
 def _display_done_text(text):
     body = _strip_discord_transcript(text)
     if body and body != "...":
         return body
-    summaries = re.findall(r"<summary>\s*(.*?)\s*</summary>", text or "", flags=re.DOTALL)
-    if summaries:
-        return re.sub(r"\s+", " ", summaries[-1]).strip() or "..."
-    return "..."
+    return extract_progress(text, limit=10000) or "..."
 
 
 class DiscordApp(AgentChatMixin):

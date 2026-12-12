@@ -57,6 +57,21 @@ def clean_reply(text):
     return re.sub(r"\n{3,}", "\n\n", text).strip() or "..."
 
 
+def extract_progress(text, limit=120):
+    """Return the newest concise <summary> from a (cumulative) streaming transcript."""
+    matches = SUMMARY_RE.findall(text or "")
+    if not matches:
+        return ""
+    return re.sub(r"\s+", " ", matches[-1]).strip()[:limit]
+
+
+def format_elapsed(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m{seconds % 60:02d}s"
+
+
 def extract_files(text):
     return re.findall(r"\[FILE:([^\]]+)\]", text or "")
 
@@ -259,6 +274,9 @@ class AgentChatMixin:
     source = "chat"
     split_limit = 1500
     ping_interval = 20
+    progress_forward = True   # 把本轮 <summary> 当进度消息推给用户，替代纯"还在处理中"心跳
+    progress_interval = 10    # 两条进度消息的最小间隔（秒）
+    progress_max = 3          # 单次任务最多几条进度，余量留给最终答复
 
     def __init__(self, agent, user_tasks):
         self.agent, self.user_tasks = agent, user_tasks
@@ -268,6 +286,15 @@ class AgentChatMixin:
 
     async def send_done(self, chat_id, raw_text, **ctx):
         await self.send_text(chat_id, build_done_text(raw_text), **ctx)
+
+    async def _notify(self, chat_id, text, **ctx):
+        """Best-effort side message: a failed progress/heartbeat must not kill the run loop."""
+        try:
+            await self.send_text(chat_id, text, **ctx)
+            return True
+        except Exception as e:
+            print(f"[{self.label}] notify failed: {e}")
+            return False
 
     async def handle_command(self, chat_id, cmd, **ctx):
         parts = (cmd or "").split()
@@ -316,26 +343,42 @@ class AgentChatMixin:
             return await self.run_agent(chat_id, cmd, **ctx)
         return await self.send_text(chat_id, HELP_TEXT, **ctx)
 
+    def _agent_for(self, chat_id):
+        """Agent serving this conversation; override for per-chat agent instances."""
+        return self.agent
+
     async def run_agent(self, chat_id, text, **ctx):
         state = {"running": True}
         self.user_tasks[chat_id] = state
+        agent = self._agent_for(chat_id)
         try:
-            await self.send_text(chat_id, "思考中...", **ctx)
-            dq = self.agent.put_task(f"{FILE_HINT}\n\n{text}", source=self.source)
-            last_ping = time.time()
+            fwd_ok = await self._notify(chat_id, "思考中...", **ctx)
+            dq = agent.put_task(f"{FILE_HINT}\n\n{text}", source=self.source)
+            started = last_ping = time.time()
+            last_step, step_no = "", 0
             while state["running"]:
                 try:
                     item = await asyncio.to_thread(dq.get, True, 3)
                 except Q.Empty:
-                    if self.agent.is_running and time.time() - last_ping > self.ping_interval:
-                        await self.send_text(chat_id, "⏳ 还在处理中，请稍等...", **ctx)
-                        last_ping = time.time()
+                    now = time.time()
+                    if fwd_ok and agent.is_running and now - last_ping > self.ping_interval:
+                        fwd_ok = await self._notify(chat_id, f"⏳ 还在处理中（已 {format_elapsed(now - started)}）", **ctx)
+                        last_ping = now
+                    continue
+                if "next" in item:
+                    if self.progress_forward and fwd_ok:
+                        step, now = extract_progress(item.get("next", "")), time.time()
+                        if (step and step != last_step and step_no < self.progress_max
+                                and now - last_ping >= self.progress_interval):
+                            step_no += 1
+                            fwd_ok = await self._notify(chat_id, f"步骤{step_no}：{step}", **ctx)
+                            last_step, last_ping = step, now
                     continue
                 if "done" in item:
                     await self.send_done(chat_id, item.get("done", ""), **ctx)
                     break
             if not state["running"]:
-                await self.send_text(chat_id, "⏹️ 已停止", **ctx)
+                await self._notify(chat_id, "⏹️ 已停止", **ctx)
         except Exception as e:
             import traceback
             print(f"[{self.label}] run_agent error: {e}")

@@ -296,6 +296,33 @@ def _strip_dsml_markers(text: str) -> str:
     if out != text: _DSML_LEAK = True
     return out
 
+def looks_like_leaked_call(text: str, tool_names=None) -> bool:
+    """True when the model wrote a tool call into content instead of the tool-call channel.
+
+    A native backend (NativeClaudeSession / NativeOAISession) sends tools through the API's
+    `tools` field, so a call-shaped tag inside content is never actionable: it never went
+    through schema validation, and its "arguments" are free text. Legacy text-protocol sessions
+    keep their own parser and do not call this. The engine must therefore retry such a turn
+    instead of parsing and executing it.
+
+    Only tags naming one of the actual tools count, and only when nothing meaningful follows
+    the tag, so ordinary prose/Markdown/HTML that happens to end a reply never trips the guard
+    (and quoting the markup inside code spans is not a leak either).
+    """
+    t = (text or '').rstrip()
+    if t.endswith('</summary>') or '<' not in t[-400:]: return False
+    names = [n for n in (tool_names or ()) if n]
+    if not names: return False
+    alt = '|'.join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    tail = t[-400:]
+    # nothing may follow the pseudo-call except the damaged quote seen in the wild ('<code_run">')
+    def _is_last(m): return tail[m.end():].strip(' \t\n\r"\'') == ''
+    for pat in (r'<\s*/?\s*(?:' + alt + r')\b[^>]{0,200}>',        # closed tag, optional junk before '>'
+                r'<\s*/?\s*(?:' + alt + r')[ \t]*["\']?$'):        # unterminated tag at the very end
+        for m in re.finditer(pat, tail, re.IGNORECASE):
+            if _is_last(m): return True
+    return False
+
 class _DsmlStreamFilter:
     # Chunk-safe stripper: holds back a trailing '<...' without '>' so a marker split across
     # SSE chunks is still removed (a plain per-chunk regex cannot see such a split tag).

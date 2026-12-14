@@ -57,10 +57,12 @@ def snapshot(source):
             frame.info.clear()
             out = io.BytesIO()
             frame.save(out, 'PNG')
-            if out.tell() > 1500000:
-                out = io.BytesIO()
-                frame.convert('RGB').save(out, 'JPEG', quality=90)
             data = out.getvalue()
+            # Keep transparency lossless; fully opaque RGBA screenshots can use JPEG.
+            if len(data) > 200_000 and (frame.mode == 'RGB' or frame.getextrema()[3][0] == 255):
+                jpeg = io.BytesIO()
+                frame.convert('RGB').save(jpeg, 'JPEG', quality=90)
+                if jpeg.tell() < len(data): data = jpeg.getvalue()
         digest = hashlib.sha256(data).hexdigest()
         dest = CACHE / digest
         if dest.is_file():
@@ -100,6 +102,27 @@ def expand(ref):
         except OSError:
             pass
     return unavailable('missing or corrupt snapshot')
+
+
+def trim_images(history, kp=0, keep_recent=4):
+    """Above 4 MiB of inline Base64, omit oldest unprotected images down to 2 MiB."""
+    total, candidates = 0, []
+    for i, msg in enumerate(history):
+        blocks = msg.get('content')
+        if not isinstance(blocks, list): continue
+        for j, block in enumerate(blocks):
+            if not isinstance(block, dict) or block.get('type') != 'image_ref': continue
+            digest = block.get('sha256')
+            if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest): continue
+            try: size = 4 * (((CACHE / digest).stat().st_size + 2) // 3)
+            except OSError: continue
+            total += size
+            if kp <= i < len(history) - keep_recent: candidates.append((blocks, j, size))
+    if total <= 4 << 20: return
+    for blocks, j, size in candidates:
+        blocks[j] = {'type': 'text', 'text': '[Older image omitted for upload budget]'}
+        total -= size
+        if total <= 2 << 20: break
 
 
 def cost(msg):

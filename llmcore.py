@@ -164,6 +164,9 @@ def trim_messages_history(history, sess):
     cap = sess.context_win * 3
     target = int(cap * getattr(sess, 'trim_keep_rate', 0.6))
     kp = sess.trim_keep_prefix
+    try: import ga_images
+    except ImportError: pass
+    else: ga_images.trim_images(history, kp)
     def cost(ms): return sum(_message_cost(m) for m in ms)
     compress_history_tags(history, interval=getattr(sess, 'cut_msg_interval', 7))
     STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
@@ -510,8 +513,28 @@ def _stamp_oai_cache_markers(messages, model):
             c = list(c); c[-1] = dict(c[-1], cache_control={'type': 'ephemeral'})
             messages[idx] = {**messages[idx], 'content': c}
 
+def _upload_timeout(payload, configured):
+    # urllib3 uses the connect timeout for sendall too. Count inline Base64 only,
+    # without serializing the payload again or copying large data URLs.
+    size = 0
+    for msg in payload.get('messages', payload.get('input', [])):
+        blocks = msg.get('content') if isinstance(msg, dict) else None
+        if not isinstance(blocks, list): continue
+        for block in blocks:
+            if not isinstance(block, dict): continue
+            if block.get('type') == 'image':  # Claude
+                src = block.get('source') or {}
+                if src.get('type') == 'base64': size += len(src.get('data') or '')
+            elif block.get('type') in ('image_url', 'input_image'):  # Chat / Responses
+                url = block.get('image_url')
+                if isinstance(url, dict): url = url.get('url')
+                if isinstance(url, str) and url.startswith('data:image/'):
+                    size += len(url) - url.find(',') - 1
+    return max(configured, 5 + size / (256 * 1024)) if size else configured
+
 def _stream_with_retry(sess, url, headers, payload, parse_fn):
     STATS['session'] = sess.name
+    timeout = (_upload_timeout(payload, sess.connect_timeout), sess.read_timeout)
     _RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
     cap = float(getattr(sess, 'max_retry_after', 60.0))
     def _delay(resp, attempt):
@@ -533,7 +556,7 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
         try:
             sess._tid = threading.get_ident()  # abort() looks up _INFLIGHT[_tid]
             with requests.post(url, headers=headers, json=payload, stream=sess.stream, 
-                               timeout=(sess.connect_timeout, sess.read_timeout), proxies=sess.proxies, verify=sess.verify) as r:
+                               timeout=timeout, proxies=sess.proxies, verify=sess.verify) as r:
                 sess.active_response = r
                 if r.status_code >= 400:
                     #pathlib.Path(__file__).parent.joinpath('temp','bad_requests.json').write_text(json.dumps({"url":url,"headers":headers,"payload":payload,"t":time.time()},ensure_ascii=False),encoding='utf-8')

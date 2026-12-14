@@ -197,8 +197,12 @@ class GenericAgent:
                 if self.force_non_stream:
                     self.llmclient.backend.stream = False
                     self.llmclient.backend.read_timeout = max(self.llmclient.backend.read_timeout, 1200)
+                initial = None
+                if task.get('images') and isinstance(self.llmclient, NativeToolClient):
+                    from llmcore import image_block
+                    initial = [{'type': 'text', 'text': raw_query}, *map(image_block, task['images'])]
                 gen = agent_runner_loop(self.llmclient, sys_prompt, raw_query, handler, TOOLS_SCHEMA,
-                                        max_turns=180, verbose=self.verbose, yield_info=True)
+                                        max_turns=180, verbose=self.verbose, yield_info=True, initial_user_content=initial)
                 for chunk in gen:
                     if consume_file(self.task_dir, '_stop'): self.abort() 
                     if self.stop_sig: break

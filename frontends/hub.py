@@ -216,10 +216,10 @@ if __name__ == '__main__':
     if not os.environ.get('GA_HUB_TOKEN'):                                   # env > persisted file > fresh random
         try: TOKEN = open(TOKEN_FILE, encoding='utf-8').read().strip() or TOKEN
         except OSError: pass
-    try:
-        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
-        with open(TOKEN_FILE, 'w', encoding='utf-8') as f: f.write(TOKEN)
-    except OSError: pass
+        try:  # only persist a token we generated/loaded; env-supplied (tests, launchers) must not clobber the real one
+            os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+            with open(TOKEN_FILE, 'w', encoding='utf-8') as f: f.write(TOKEN)
+        except OSError: pass
     STATUS = {'offline': 404, 'gone': 404, 'timeout': 504, 'nosupport': 501, 'badop': 400, 'busy': 409, 'idle': 409}
     p2p = None
     @asynccontextmanager

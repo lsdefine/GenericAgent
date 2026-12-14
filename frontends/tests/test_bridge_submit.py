@@ -116,7 +116,7 @@ class TestAddMessageExtra:
 
 
 class TestImagePathExtraction:
-    """Test image_paths extraction from image_metas (used for _patch_chat_for_images)."""
+    """Test image_paths extraction from image_metas for run_agent_turn."""
 
     def test_extracts_paths(self):
         image_metas = [
@@ -223,14 +223,6 @@ class TestRunAgentTurnScope:
             f"Use 'sess.id' instead — 'sid' is only defined in submit_prompt's scope."
         )
 
-    def test_patch_chat_for_images_exists(self):
-        """_patch_chat_for_images must exist in bridge — it's the image injection path."""
-        source = self._get_bridge_source()
-        assert "_patch_chat_for_images" in source, (
-            "_patch_chat_for_images method missing from desktop_bridge.py — "
-            "image uploads will silently fail (agent won't see images)"
-        )
-
     def test_submit_prompt_separates_agent_prompt_from_stored_message(self):
         """submit_prompt must store clean prompt in message but pass paths to agent."""
         source = self._get_bridge_source()
@@ -257,5 +249,5 @@ class TestRunAgentTurnScope:
         body = self._extract_method_body(source, "submit_prompt")
         assert "image_paths" in body, (
             "submit_prompt must extract image_paths from image_metas and pass to "
-            "run_agent_turn. Without this, _patch_chat_for_images receives None."
+            "run_agent_turn so agent.put_task receives the attachments."
         )

@@ -77,12 +77,32 @@ def __getattr__(name):
     if name == 'mykeys': return reload_mykeys()[0]
     raise AttributeError(f"module 'llmcore' has no attribute {name}")
 
+def image_block(source, *, expand=False):
+    """Snapshot an attachment, or expand a stored reference for a model."""
+    try:
+        import ga_images
+    except ImportError as exc:
+        return {'type': 'text', 'text': f'[Image unavailable: {exc}. Check local ga_images.py.]'}
+    return ga_images.expand(source) if expand else ga_images.snapshot(source)
+
+def _image_cost(m):
+    blocks = m.get('content')
+    if not isinstance(blocks, list) or not any(isinstance(b, dict) and b.get('type') == 'image_ref' for b in blocks): return 0
+    try:
+        import ga_images
+    except ImportError:
+        return 0  # restored references will expand as text
+    return ga_images.cost(m)
+
+def _message_cost(m):
+    return len(json.dumps(m, ensure_ascii=False)) + _image_cost(m)
+
 def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, interval=5):
     """Compress <thinking>/<tool_use>/<tool_result> tags in older messages to save tokens."""
     compress_history_tags._cd = getattr(compress_history_tags, '_cd', 0) + 1
     if force: compress_history_tags._cd = 0
     if compress_history_tags._cd % interval != 0: return messages
-    _before = sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)
+    _before = sum(_message_cost(m) for m in messages)
     _pats = {tag: re.compile(rf'(<{tag}>)([\s\S]*?)(</{tag}>)') for tag in ('thinking', 'think', 'tool_use', 'tool_result')}
     _hist_pat = re.compile(r'<(history|key_info|earlier_context|global_memory)>[\s\S]*?</\1>')
     def _trunc_str(s): return s[:max_len//2] + '\n...[Truncated]...\n' + s[-max_len//2:] if isinstance(s, str) and len(s) > max_len else s
@@ -108,7 +128,7 @@ def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, in
                             if isinstance(sub, dict) and sub.get('type') == 'text': sub['text'] = _trunc_str(sub.get('text'))
                 elif t == 'tool_use' and isinstance(b.get('input'), dict):
                     for k, v in b['input'].items(): b['input'][k] = _trunc_str(v)
-    print(f"[Cut] {_before} -> {sum(len(json.dumps(m, ensure_ascii=False)) for m in messages)}")
+    print(f"[Cut] {_before} -> {sum(_message_cost(m) for m in messages)}")
     return messages
 
 def _sanitize_leading_user_msg(msg):
@@ -117,7 +137,7 @@ def _sanitize_leading_user_msg(msg):
     msg = dict(msg)  # 浅拷贝外层 dict
     content = msg.get('content')
     if not isinstance(content, list): return msg
-    texts = []
+    texts, blocks = [], []
     for block in content:
         if not isinstance(block, dict): continue
         if block.get('type') == 'tool_result':
@@ -125,7 +145,11 @@ def _sanitize_leading_user_msg(msg):
             if isinstance(c, list): texts.extend(b.get('text', '') for b in c if isinstance(b, dict))
             else: texts.append(str(c))
         elif block.get('type') == 'text': texts.append(block.get('text', ''))
-    msg['content'] = [{"type": "text", "text": '\n'.join(t for t in texts if t)}]
+        elif block.get('type') == 'image_ref':
+            if texts: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
+            blocks.append(block); texts = []
+    if texts or not blocks: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
+    msg['content'] = blocks
     return msg
 
 _oldprint = print
@@ -140,19 +164,19 @@ def trim_messages_history(history, sess):
     cap = sess.context_win * 3
     target = int(cap * getattr(sess, 'trim_keep_rate', 0.6))
     kp = sess.trim_keep_prefix
-    def cost(ms): return sum(len(json.dumps(m, ensure_ascii=False)) for m in ms)
+    def cost(ms): return sum(_message_cost(m) for m in ms)
     compress_history_tags(history, interval=getattr(sess, 'cut_msg_interval', 7))
     STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
     compress_history_tags(history, keep_recent=4, force=True)
     if cost(history) <= target: return
-    pre, post = history[:kp], history[kp:]; costs = [len(json.dumps(m, ensure_ascii=False)) for m in post]; c = cost(pre) + sum(costs); i = 0
+    pre, post = history[:kp], history[kp:]; costs = [_message_cost(m) for m in post]; c = cost(pre) + sum(costs); i = 0
     while len(post) - i > 9 and c > target:
         c -= costs[i]; i += 1
         while i < len(post) and post[i].get('role') != 'user': c -= costs[i]; i += 1
-        if i < len(post): old = costs[i]; post[i] = _sanitize_leading_user_msg(post[i]); costs[i] = len(json.dumps(post[i], ensure_ascii=False)); c += costs[i] - old
+        if i < len(post): old = costs[i]; post[i] = _sanitize_leading_user_msg(post[i]); costs[i] = _message_cost(post[i]); c += costs[i] - old
     post = post[i:]
-    if kp and pre:
+    if i and pre:
         m = pre[-1]
         if m.get('role') == 'assistant' and isinstance(m.get('content'), list):
             m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'tool_use')] or [{"type": "text", "text": "..."}]
@@ -814,6 +838,7 @@ def _fix_messages(messages):
                 tid = b.get('tool_use_id') if isinstance(b, dict) and b.get('type') == 'tool_result' else None
                 if tid and tid in prev_uses and tid not in got: got[tid] = b
                 elif isinstance(b, dict) and b.get('type') == 'tool_result': rest.append({"type": "text", "text": str(b.get('content', ''))})
+                elif isinstance(b, dict) and b.get('type') == 'image_ref': rest.append(image_block(b, expand=True))
                 else: rest.append(b)
             m['content'] = [got.get(u) or {"type": "tool_result", "tool_use_id": u, "content": "(error)"} for u in prev_uses] + rest
             prev_uses = []
@@ -1146,7 +1171,8 @@ class NativeToolClient:
             if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": ""})
         self._pending_tool_ids = []
         # Filter whitespace-only text blocks that cause 400 on strict API proxies
-        filtered_content = [c for c in combined_content if c.get("text", "").strip()]
+        filtered_content = [image_block(c['source'] if isinstance(c.get('source'), dict) else {}) if c.get('type') == 'image' else c
+                            for c in combined_content if c.get('type') in ('image', 'image_ref') or c.get('text', '').strip()]
         final_content = tool_result_blocks + filtered_content
         if not final_content: final_content = [{"type": "text", "text": "."}]
         merged = {"role": "user", "content": final_content}

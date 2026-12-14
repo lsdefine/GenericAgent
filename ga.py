@@ -285,6 +285,7 @@ class GenericAgentHandler(BaseHandler):
         self.cwd = cwd;  self.current_turn = 0
         self.history_info = last_history if last_history else []
         self.code_stop_signal = []
+        self._images = []
         self._done_hooks = []
         self.print = safe_print
 
@@ -432,6 +433,13 @@ class GenericAgentHandler(BaseHandler):
         '''读取文件内容。从第start行开始读取。如有keyword则返回第一个keyword(忽略大小写)周边内容'''
         path = self._get_abs_path(args.get("path", ""))
         yield f"\n[Action] Reading file: {path}\n"
+        if path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
+            from llmcore import NativeToolClient, image_block
+            block = image_block(path) if isinstance(self.parent.llmclient, NativeToolClient) else {'text': '[Image unavailable: legacy client]'}
+            if block.get('type') == 'image_ref':
+                self._images.append(block)
+            result = block.get('text') or f"[Image {len(self._images)}: {block['width']}x{block['height']}]"
+            return StepOutcome(result, next_prompt=self._get_anchor_prompt(skip=args.get('_index', 0) > 0))
         start = _arg(args, "start", 1, int)
         count = _arg(args, "count", 200, int)
         keyword = args.get("keyword")
@@ -575,6 +583,9 @@ class GenericAgentHandler(BaseHandler):
         if injprompt: next_prompt += f"\n\n[MASTER] {injprompt}\n"
         self.parent.intervene = self.parent.extrakeyinfo = None
         for hook in list(getattr(self.parent, '_turn_end_hooks', {}).values()): hook(locals())  # current readonly
+        if self._images:
+            images, self._images = self._images, []
+            return [{'type': 'text', 'text': next_prompt}, *images]
         return next_prompt
 
 def load_L1():

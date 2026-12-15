@@ -25,6 +25,7 @@ class _Reader:
         self.path = path
         self.cursor = 0  # first unconsumed audio sample, not wall time
         self.frame = -1
+        self.last_sent = None
 
     def _run(self, seek, *args):
         cmd = [ga_media._ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
@@ -56,10 +57,22 @@ class _Reader:
                                '-fps_mode', 'passthrough', '-q:v', '3', '-update', '1', str(image))
             times = re.findall(rb'\bpts:\s*(\d+)\s+pts_time:', result.stderr)
             if not times or int(times[-1]) <= self.frame: return []
+            pts = int(times[-1])
+            label = f'screen {pts/1e6:.3f}s'
+            # Compare to the last delivered image, not the last sample: small edits accumulate.
+            from PIL import Image, ImageChops
+            with Image.open(image) as src:
+                preview = src.reduce(4)
+            if self.last_sent is not None and self.last_sent.size == preview.size:
+                # Take absolute differences before luma conversion to retain color changes.
+                hist = ImageChops.difference(preview, self.last_sent).convert('L').histogram()
+                if sum(hist[16:]) < 16 and sum(hist[6:]) < 256:
+                    self.frame = pts
+                    return [_text(f'{label} 无变化')]
             ref = ga_media.snapshot(image)
             if ref['type'] != 'image_ref': return [ref]
-            self.frame = int(times[-1])
-            return [_text(f'screen {self.frame/1e6:.3f}s'), ref]
+            self.frame, self.last_sent = pts, preview
+            return [_text(label), ref]
 
     def read(self, audio=True):
         if not self.path.exists() or not self.path.stat().st_size: return []

@@ -73,7 +73,7 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
                 if istimeout: full_stdout.append("\n[Timeout Error] 超时强制终止")
                 else: full_stdout.append("\n[Stopped] 用户强制终止")
                 break
-            time.sleep(1)
+            t.join(timeout=1)
 
         t.join(timeout=1)
         exit_code = process.poll()

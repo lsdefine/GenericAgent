@@ -86,22 +86,28 @@ class _Reader:
 
 
 def _launch(path, audio, demo):
-    if sys.platform == 'darwin':
-        from .mac import APP
-        if not APP.exists():
-            raise RuntimeError('Build the panel first: python plugins/ga_live/mac.py /path/to/ffmpeg')
-        if audio not in ('none', 'default'):
-            raise ValueError('The macOS panel supports default microphone or none')
-        cmd = ['open', '-g', '-n', '-W', str(APP), '--args', str(path.parent)]
-        if demo: cmd.append('--demo')
-        if audio == 'none': cmd.append('--silent')
-        (path.parent / 'attached').touch()
-        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
     cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio]
-    if demo: cmd.append('--demo')
+    if demo: cmd += ['--demo', '--seconds', '120']
+    env = os.environ.copy()
+    if sys.platform == 'darwin':
+        from .mac import PANEL
+        if not PANEL.is_file():
+            raise RuntimeError('Run python plugins/ga_live/mac.py [/path/to/ffmpeg-9.1] first')
+        env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
     with path.with_suffix('.log').open('wb') as log:
-        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log,
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    panel = None
+    if sys.platform == 'darwin':
+        # Both GA and the stop button can write q directly to FFmpeg's stdin.
+        try:
+            panel = subprocess.Popen([PANEL, path] + (['--demo'] if demo else []),
+                                     stdin=subprocess.DEVNULL, stdout=proc.stdin)
+        except OSError:
+            proc.kill()
+            proc.wait()
+            raise
+    return proc, panel
 
 
 def attach(handler, *, audio='default', demo=False):
@@ -115,8 +121,7 @@ def attach(handler, *, audio='default', demo=False):
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
     reader = _Reader(path)
-    proc = _launch(path, audio, demo)
-    lease = path.parent / 'attached'
+    proc, panel = _launch(path, audio, demo)
     done = threading.Event()
 
     def close():
@@ -125,18 +130,19 @@ def attach(handler, *, audio='default', demo=False):
 
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
-        try:
-            while not handler.code_stop_signal and not done.wait(0.5):
-                if proc.poll() is not None: continue  # keep tail for the next normal turn
-                if sys.platform == 'darwin': os.utime(lease)
-        finally:
-            close()
-            if sys.platform == 'darwin':
-                lease.unlink(missing_ok=True)
-            elif proc.poll() is None:
-                try: proc.communicate(b'q\n', timeout=5)
-                except subprocess.TimeoutExpired: proc.terminate()
-            proc.wait()
+        while not handler.code_stop_signal and not done.wait(0.25):
+            if proc.poll() is not None or (panel and panel.poll() is not None): break
+        if proc.poll() is None:
+            try: proc.communicate(b'q\n', timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        if panel and panel.poll() is None:
+            panel.terminate()
+            panel.wait()
+        # Keep the tail for the next turn unless the task itself was cancelled.
+        while not handler.code_stop_signal and not done.wait(0.25): pass
+        close()
 
     def turn_end(ctx):
         if ctx['self'] is not handler or done.is_set(): return

@@ -90,7 +90,7 @@ def inputs(fps, audio, demo, source='screen'):
 
 
 AUDIO_HZ = 24000
-MAX_EDGE = 1536  # GA Media's thumbnail limit; don't encode pixels the model won't see.
+MAX_EDGE = 1024  # Limit Live frames without reducing ordinary screenshot resolution.
 
 
 def command(args):

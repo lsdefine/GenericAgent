@@ -168,8 +168,8 @@ def expand(ref):
 
 
 def trim_media(history, kp=0, keep_recent=4):
-    """Above 4 MiB of inline Base64, omit oldest unprotected media down to 2 MiB."""
-    total, candidates = 0, []
+    """Trim >8 images to 4 and >4 MiB to 2 MiB, protecting prefix and current input."""
+    total, images, candidates = 0, 0, []
     for i, msg in enumerate(history):
         blocks = msg.get('content')
         if not isinstance(blocks, list): continue
@@ -180,13 +180,16 @@ def trim_media(history, kp=0, keep_recent=4):
             try: size = 4 * (((CACHE / digest).stat().st_size + 2) // 3)
             except OSError: continue
             total += size
-            if kp <= i < len(history) - keep_recent: candidates.append((blocks, j, size))
-    if total <= 4 << 20: return
-    for blocks, j, size in candidates:
+            images += block['type'] == 'image_ref'
+            if kp <= i < len(history) - 1: candidates.append((blocks, j, size, i))
+    target = 2 << 20 if total > 4 << 20 else total
+    drop = images - 4 if images > 8 else 0
+    for blocks, j, size, i in candidates:
         kind = blocks[j]['type'].removesuffix('_ref')
+        if not (drop > 0 and kind == 'image' or total > target and i < len(history) - keep_recent): continue
         blocks[j] = {'type': 'text', 'text': f'[Older {kind} omitted for upload budget]'}
         total -= size
-        if total <= 2 << 20: break
+        drop -= kind == 'image'
 
 
 def cost(msg):

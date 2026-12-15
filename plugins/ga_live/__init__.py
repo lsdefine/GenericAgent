@@ -123,8 +123,10 @@ def attach(handler, *, audio='default', demo=False):
     reader = _Reader(path)
     proc, panel = _launch(path, audio, demo)
     done = threading.Event()
+    idle = '[Live] Continue observing.'
 
     def close():
+        if idle in handler._done_hooks: handler._done_hooks.remove(idle)
         if hooks.get(key) is turn_end: hooks.pop(key, None)
         done.set()
 
@@ -148,7 +150,12 @@ def attach(handler, *, audio='default', demo=False):
         if ctx['self'] is not handler or done.is_set(): return
         if (ctx['exit_reason'] and not ctx['next_prompt']) or ctx['turn'] >= handler.max_turns:
             return close()
+        if ctx['exit_reason'] and idle in ctx['next_prompt']:
+            try: proc.wait(timeout=2)
+            except subprocess.TimeoutExpired: pass
         ended = proc.poll() is not None
+        if not ended and idle not in handler._done_hooks:
+            handler._done_hooks.append(idle)
         try:
             handler._media.extend(reader.read(audio != 'none'))
             if ended:

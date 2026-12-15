@@ -1,0 +1,146 @@
+"""Opt-in, task-local GA Live. In inline_eval: from plugins.ga_live import attach; _r = attach(handler)
+
+Only attach with the user's consent: new audio and the latest screen frame go to the model.
+No background inference. The original recording stays in the returned directory for replay.
+"""
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+
+import ga_media
+from . import recorder
+
+
+def _text(value):
+    return {'type': 'text', 'text': f'[Live {value}]'}
+
+
+class _Reader:
+    # Measure cursor and decoded sample counts on the same clock, even for older recordings.
+    def __init__(self, path):
+        self.path = path
+        self.cursor = 0  # first unconsumed audio sample, not wall time
+        self.frame = -1
+
+    def _run(self, seek, *args):
+        cmd = [ga_media._ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
+               *seek, '-f', 'mpegts', '-i', str(self.path), *args]
+        return subprocess.run(cmd, capture_output=True, check=True, timeout=15,
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+    def _audio(self):
+        # Seek a little early, then trim exactly in sample units. Do not count PTS gaps as sound.
+        start, hz = self.cursor, recorder.AUDIO_HZ
+        seek = ['-ss', str(start / hz - 2)] if start > 2 * hz else []
+        result = self._run(seek, '-map', '0:a:0', '-af',
+                           f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},ashowinfo',
+                           '-f', 'flac', 'pipe:1')
+        times = re.findall(rb'pts:(\d+) .*?nb_samples:(\d+)', result.stderr)
+        if not times: return []
+        first = int(times[0][0]); end = sum(map(int, times[-1]))
+        ref = ga_media.snapshot(result.stdout, 'audio')
+        if ref['type'] != 'audio_ref': return [ref]
+        self.cursor = end
+        return [_text(f'audio {first/hz:.3f}–{end/hz:.3f}s'), ref]
+
+    def _screen(self):
+        # Overwrite one temporary image, not the TS. Preserve the native video PTS.
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'last.jpg'
+            result = self._run(['-sseof', '-2'], '-map', '0:v:0', '-vf',
+                               'settb=AVTB,showinfo=checksum=0',
+                               '-fps_mode', 'passthrough', '-q:v', '3', '-update', '1', str(image))
+            times = re.findall(rb'\bpts:\s*(\d+)\s+pts_time:', result.stderr)
+            if not times or int(times[-1]) <= self.frame: return []
+            ref = ga_media.snapshot(image)
+            if ref['type'] != 'image_ref': return [ref]
+            self.frame = int(times[-1])
+            return [_text(f'screen {self.frame/1e6:.3f}s'), ref]
+
+    def read(self, audio=True):
+        if not self.path.exists() or not self.path.stat().st_size: return []
+        blocks = []
+        for extract in ([self._audio, self._screen] if audio else [self._screen]):
+            try:
+                blocks.extend(extract())
+            except (OSError, subprocess.SubprocessError) as exc:
+                blocks.append(_text(f'{extract.__name__[1:]} unavailable: {type(exc).__name__}'))
+        return blocks
+
+
+def _launch(path, audio, demo):
+    if sys.platform == 'darwin':
+        from .mac import APP
+        if not APP.exists():
+            raise RuntimeError('Build the panel first: python plugins/ga_live/mac.py /path/to/ffmpeg')
+        if audio not in ('none', 'default'):
+            raise ValueError('The macOS panel supports default microphone or none')
+        cmd = ['open', '-g', '-n', '-W', str(APP), '--args', str(path.parent)]
+        if demo: cmd.append('--demo')
+        if audio == 'none': cmd.append('--silent')
+        (path.parent / 'attached').touch()
+        return subprocess.Popen(cmd, stdin=subprocess.DEVNULL)
+    cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio]
+    if demo: cmd.append('--demo')
+    with path.with_suffix('.log').open('wb') as log:
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+def attach(handler, *, audio='default', demo=False):
+    """Start once per task. Return the recording path; demo uses no capture devices."""
+    hooks = vars(handler.parent).setdefault('_turn_end_hooks', {})
+    key = ('ga_live', id(handler))
+    if key in hooks: return hooks[key].path
+    try:
+        ga_media._ffmpeg()
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
+    path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
+    reader = _Reader(path)
+    proc = _launch(path, audio, demo)
+    lease = path.parent / 'attached'
+    done = threading.Event()
+
+    def close():
+        if hooks.get(key) is turn_end: hooks.pop(key, None)
+        done.set()
+
+    def supervise():
+        # agentmain signals cancellation in finally, including on backend failures.
+        try:
+            while not handler.code_stop_signal and not done.wait(0.5):
+                if proc.poll() is not None: continue  # keep tail for the next normal turn
+                if sys.platform == 'darwin': os.utime(lease)
+        finally:
+            close()
+            if sys.platform == 'darwin':
+                lease.unlink(missing_ok=True)
+            elif proc.poll() is None:
+                try: proc.communicate(b'q\n', timeout=5)
+                except subprocess.TimeoutExpired: proc.terminate()
+            proc.wait()
+
+    def turn_end(ctx):
+        if ctx['self'] is not handler or done.is_set(): return
+        if (ctx['exit_reason'] and not ctx['next_prompt']) or ctx['turn'] >= handler.max_turns:
+            return close()
+        ended = proc.poll() is not None
+        try:
+            handler._media.extend(reader.read(audio != 'none'))
+            if ended:
+                msg = 'ended' if path.exists() and path.stat().st_size else f'failed; check {path.parent}'
+                handler._media.append(_text(msg))
+        except Exception as exc:
+            handler._media.append(_text(f'error: {exc}'))
+        finally:
+            if ended: close()
+
+    turn_end.path = str(path)
+    hooks[key] = turn_end
+    threading.Thread(target=supervise, name='ga_live', daemon=True).start()
+    return turn_end.path

@@ -1,0 +1,114 @@
+"""Record the desktop and one audio input to a growing MPEG-TS file. Stop with q or Ctrl+C.
+
+    python recorder.py --list
+    python recorder.py live.ts                         # macOS / Linux X11, default audio
+    python recorder.py live.ts --audio "Microphone (...)"  # Windows DirectShow name
+    python recorder.py silent.ts --audio none
+    python recorder.py test.ts --demo --seconds 5      # synthetic, no devices
+
+Requires FFmpeg (PATH or optional imageio-ffmpeg) with the platform capture drivers.
+"""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+
+def ffmpeg():
+    if exe := shutil.which('ffmpeg'):
+        return exe
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        return get_ffmpeg_exe()
+    except (ImportError, RuntimeError):
+        raise SystemExit('Install FFmpeg or run: python -m pip install imageio-ffmpeg')
+
+
+def list_devices(exe):
+    if sys.platform == 'darwin':
+        args = ['-f', 'avfoundation', '-list_devices', 'true', '-i', '']
+    elif sys.platform == 'win32':
+        args = ['-f', 'dshow', '-list_devices', 'true', '-i', 'dummy']
+    elif sys.platform.startswith('linux'):
+        args = ['-sources', 'pulse']
+    else:
+        raise SystemExit(f'Unsupported platform: {sys.platform}')
+    # DirectShow and AVFoundation normally finish enumeration with AVERROR_EXIT.
+    result = subprocess.run([exe, '-hide_banner', *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    text = result.stdout.decode('utf-8', errors='replace')
+    print(text, end='')
+    return 0 if 'Immediate exit requested' in text else result.returncode
+
+
+def inputs(fps, audio, demo):
+    if demo:
+        video = ['-re', '-f', 'lavfi', '-i', f'testsrc2=size=640x360:rate={fps}']
+        sound = ['-re', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000']
+    elif sys.platform == 'darwin':
+        # Keep both tracks on one capture clock. Use FFmpeg 9.1+ for the AVFoundation buffer fix.
+        return ['-f', 'avfoundation', '-framerate', fps, '-capture_cursor', '1',
+                '-pixel_format', 'uyvy422', '-i', f'Capture screen 0:{audio}']
+    elif sys.platform == 'win32':
+        if audio == 'default':
+            raise SystemExit('Use --list, then --audio "DirectShow device name" or --audio none')
+        video = ['-f', 'gdigrab', '-framerate', fps, '-i', 'desktop']
+        sound = ['-f', 'dshow', '-i', f'audio={audio}']
+    elif sys.platform.startswith('linux'):
+        display = os.getenv('DISPLAY')
+        if not display or os.getenv('XDG_SESSION_TYPE') == 'wayland' or os.getenv('WAYLAND_DISPLAY'):
+            raise SystemExit('Requires an X11 desktop; native Wayland capture is not supported')
+        video = ['-f', 'x11grab', '-framerate', fps, '-i', display]
+        sound = ['-f', 'pulse', '-i', audio]
+    else:
+        raise SystemExit(f'Unsupported platform: {sys.platform}')
+    return video if audio == 'none' else video + sound
+
+
+AUDIO_HZ = 24000
+MAX_EDGE = 1536  # GA Media's thumbnail limit; don't encode pixels the model won't see.
+
+
+def command(args):
+    fps = str(args.fps)
+    sources = inputs(fps, args.audio, args.demo)
+    cmd = [ffmpeg(), '-hide_banner', '-n', *sources, '-map', '0:v:0']
+    if args.audio != 'none':
+        track = '0:a:0' if sys.platform == 'darwin' and not args.demo else '1:a:0'
+        cmd += ['-map', track, '-c:a', 'aac', '-ac', '1', '-ar', str(AUDIO_HZ), '-b:a', '40k']
+    if args.seconds:
+        cmd += ['-t', str(args.seconds)]
+    # Short GOP and immediate TS writes for readers seeking near the live edge.
+    scale = (f"scale='min(iw,{MAX_EDGE})':'min(ih,{MAX_EDGE})':"
+             'force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear')
+    return cmd + ['-vf', scale, '-pix_fmt', 'yuv420p',
+                  '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-g', fps,
+                  '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(args.output.absolute())]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('output', nargs='?', type=Path, help='new local .ts file')
+    parser.add_argument('--list', action='store_true', help='list input devices and exit')
+    parser.add_argument('--audio', default='default', help='audio input name, default, or none')
+    parser.add_argument('--fps', type=int, default=5)
+    parser.add_argument('--seconds', type=int, help='stop after this many seconds')
+    parser.add_argument('--demo', action='store_true', help='synthetic video and tone instead of devices')
+    args = parser.parse_args()
+    if args.list:
+        return list_devices(ffmpeg())
+    if not args.output or args.output.suffix.lower() != '.ts':
+        parser.error('specify a new .ts file')
+    if args.output.exists() or not args.output.parent.is_dir():
+        parser.error('output already exists or directory is missing')
+    if not 1 <= args.fps <= 60 or (args.seconds is not None and args.seconds <= 0):
+        parser.error('fps must be 1..60 and seconds must be positive')
+    cmd = command(args)
+    if os.name == 'posix':
+        os.execv(cmd[0], cmd)  # one PID for stop signals
+    return subprocess.call(cmd)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

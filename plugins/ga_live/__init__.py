@@ -1,6 +1,6 @@
 """Opt-in, task-local GA Live. In inline_eval: from plugins.ga_live import attach; _r = attach(handler)
 
-Only attach with the user's consent: new audio and the latest screen frame go to the model.
+Only attach with the user's consent: new audio and the latest screen or camera frame go to the model.
 No background inference. The original recording stays in the returned directory for replay.
 """
 import os
@@ -21,7 +21,8 @@ def _text(value):
 
 class _Reader:
     # Measure cursor and decoded sample counts on the same clock, even for older recordings.
-    def __init__(self, path):
+    def __init__(self, path, video='screen'):
+        self.source = 'screen' if video == 'screen' else 'camera'
         self.path = path
         self.cursor = 0  # first unconsumed audio sample, not wall time
         self.frame = -1
@@ -48,7 +49,7 @@ class _Reader:
         self.cursor = end
         return [_text(f'audio {first/hz:.3f}–{end/hz:.3f}s'), ref]
 
-    def _screen(self):
+    def _video(self):
         # Overwrite one temporary image, not the TS. Preserve the native video PTS.
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / 'last.jpg'
@@ -58,7 +59,7 @@ class _Reader:
             times = re.findall(rb'\bpts:\s*(\d+)\s+pts_time:', result.stderr)
             if not times or int(times[-1]) <= self.frame: return []
             pts = int(times[-1])
-            label = f'screen {pts/1e6:.3f}s'
+            label = f'{self.source} {pts/1e6:.3f}s'
             # Compare to the last delivered image, not the last sample: small edits accumulate.
             from PIL import Image, ImageChops
             with Image.open(image) as src:
@@ -77,16 +78,17 @@ class _Reader:
     def read(self, audio=True):
         if not self.path.exists() or not self.path.stat().st_size: return []
         blocks = []
-        for extract in ([self._audio, self._screen] if audio else [self._screen]):
+        for extract in ([self._audio, self._video] if audio else [self._video]):
             try:
                 blocks.extend(extract())
             except (OSError, subprocess.SubprocessError) as exc:
-                blocks.append(_text(f'{extract.__name__[1:]} unavailable: {type(exc).__name__}'))
+                source = self.source if extract == self._video else 'audio'
+                blocks.append(_text(f'{source} unavailable: {type(exc).__name__}'))
         return blocks
 
 
-def _launch(path, audio, demo):
-    cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio]
+def _launch(path, audio, demo, video):
+    cmd = [sys.executable, recorder.__file__, str(path), '--audio', audio, f'--video={video}']
     if demo: cmd += ['--demo', '--seconds', '120']
     env = os.environ.copy()
     if sys.platform == 'darwin':
@@ -110,18 +112,27 @@ def _launch(path, audio, demo):
     return proc, panel
 
 
-def attach(handler, *, audio='default', demo=False):
-    """Start once per task. Return the recording path; demo uses no capture devices."""
+def attach(handler, *, video='screen', audio='default', demo=False):
+    """Start once per task and return the recording path. Demo uses no devices.
+
+    With explicit consent, video='camera' or a camera name replaces screen capture.
+    Use audio='none' for silent video. On Linux select cameras by /dev/videoN.
+    """
+    if not isinstance(video, str) or not video.strip() or (demo and video != 'screen'):
+        raise ValueError('Specify a video source or demo mode, not both')
     hooks = vars(handler.parent).setdefault('_turn_end_hooks', {})
     key = ('ga_live', id(handler))
-    if key in hooks: return hooks[key].path
+    if key in hooks:
+        if hooks[key].source != (video, audio, demo):
+            raise RuntimeError('Stop the current Live before switching sources')
+        return hooks[key].path
     try:
         ga_media._ffmpeg()
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
-    reader = _Reader(path)
-    proc, panel = _launch(path, audio, demo)
+    reader = _Reader(path, video)
+    proc, panel = _launch(path, audio, demo, video)
     done = threading.Event()
     idle = '[Live] Continue observing.'
 
@@ -166,6 +177,7 @@ def attach(handler, *, audio='default', demo=False):
         finally:
             if ended: close()
 
+    turn_end.source = (video, audio, demo)
     turn_end.path = str(path)
     hooks[key] = turn_end
     threading.Thread(target=supervise, name='ga_live', daemon=True).start()

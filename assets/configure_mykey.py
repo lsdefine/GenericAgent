@@ -93,7 +93,7 @@ LLM_PROVIDERS = [
             'api_mode': 'chat_completions', 'reasoning_effort': 'high',
             'max_retries': 3, 'connect_timeout': 10, 'read_timeout': 120,
         },
-        'key_hint': '在 https://www.atlascloud.ai/ 获取 API Key',
+        'key_hint': '在 https://www.atlascloud.ai/?utm_source=github&utm_medium=link&utm_campaign=GenericAgent 获取 API Key',
         'model_choices': [
             'deepseek-ai/deepseek-v4-pro',
             'deepseek-ai/deepseek-v4-flash',

@@ -42,7 +42,7 @@ ljqCtrl.Click(ox + (bbox[0]+bbox[2])//2, oy + (bbox[1]+bbox[3])//2)
 - **⚠️ 窗口坐标转换陷阱**：使用 `win32gui.GetWindowRect(hwnd)` 获取的矩形包含标题栏和边框，而截图内容是客户区。点击截图内元素时，必须用 `win32gui.ClientToScreen(hwnd, (0, 0))` 获取客户区原点的屏幕坐标，再加上截图内坐标。禁止直接用 GetWindowRect 左上角 + 截图坐标。**同理禁止 `DwmGetWindowAttribute(hwnd, 9, ...)` 取窗口矩形替代 ClientToScreen，它也包含标题栏/阴影。**
 - **点击验收**：局部diff=0或AXClick=False未必失败；看控件值/焦点/截图，勿盲重试。
 - **⚠️ win32 DPI 坐标陷阱**：未调用 `SetProcessDPIAware()` 时，`GetWindowRect/ClientToScreen/GetClientRect` 等拿到的窗口/客户区坐标通常是**逻辑坐标**，必须进行换算！
-- **文本输入**：聚焦后 Windows 用 `pyperclip.copy(s); ljqCtrl.Press('ctrl+v')`；macOS 用 `ljqCtrl.TypeText(s)`，拼音下若选区未替换，英文可改逐键 `Press`，核对候选词后回车上屏。
+- **文本输入**：先聚焦输入框。Windows 无 TypeText/SendKeys，用 `pyperclip.copy('文本'); ljqCtrl.Press('ctrl+v')`；macOS 用 `ljqCtrl.TypeText('文本')`。
 
 ## 5. macOS：优先 AX 控件定位，不可用再走图像识别
 > **首选封装**：`AXElements(pid或bundle_id或app名)` 返回控件树及物理坐标；`AXFind(...,enabled_only=True)` 过滤可用控件；`AXClick(node)` 优先 AXPress，失败回退坐标点击。

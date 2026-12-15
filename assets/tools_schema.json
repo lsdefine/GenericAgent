@@ -11,7 +11,7 @@
   }},
   {"type": "function", "function": {
     "name": "file_read",
-    "description": "Read file. Read before modify for latest context and line numbers",
+    "description": "Read text, images or audio (WAV, MP3, M4A, FLAC, AAC, Ogg, Opus, WebM). Read before modify for latest context and line numbers",
     "parameters": {"type": "object", "properties": {
       "path": {"type": "string", "description": "Relative or absolute"},
       "start": {"type": "integer", "description": "Start line number (1-based)"},

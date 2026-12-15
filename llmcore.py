@@ -77,25 +77,29 @@ def __getattr__(name):
     if name == 'mykeys': return reload_mykeys()[0]
     raise AttributeError(f"module 'llmcore' has no attribute {name}")
 
-def image_block(source, *, expand=False):
-    """Snapshot an attachment, or expand a stored reference for a model."""
-    try:
-        import ga_images
-    except ImportError as exc:
-        return {'type': 'text', 'text': f'[Image unavailable: {exc}. Check local ga_images.py.]'}
-    return ga_images.expand(source) if expand else ga_images.snapshot(source)
+_MEDIA_REFS = ('image_ref', 'audio_ref')
 
-def _image_cost(m):
-    blocks = m.get('content')
-    if not isinstance(blocks, list) or not any(isinstance(b, dict) and b.get('type') == 'image_ref' for b in blocks): return 0
+
+def media_block(source, kind='image', *, expand=False):
+    """Snapshot an explicit local attachment, or expand a history reference."""
     try:
-        import ga_images
+        import ga_media
+    except ImportError as exc:
+        return {'type': 'text', 'text': f'[Media unavailable: {exc}. Check local ga_media.py.]'}
+    return ga_media.expand(source) if expand else ga_media.snapshot(source, kind)
+
+
+def _media_cost(m):
+    blocks = m.get('content')
+    if not isinstance(blocks, list) or not any(isinstance(b, dict) and b.get('type') in _MEDIA_REFS for b in blocks): return 0
+    try:
+        import ga_media
     except ImportError:
         return 0  # restored references will expand as text
-    return ga_images.cost(m)
+    return ga_media.cost(m)
 
 def _message_cost(m):
-    return len(json.dumps(m, ensure_ascii=False)) + _image_cost(m)
+    return len(json.dumps(m, ensure_ascii=False)) + _media_cost(m)
 
 def compress_history_tags(messages, keep_recent=10, max_len=800, force=False, interval=5):
     """Compress <thinking>/<tool_use>/<tool_result> tags in older messages to save tokens."""
@@ -145,7 +149,7 @@ def _sanitize_leading_user_msg(msg):
             if isinstance(c, list): texts.extend(b.get('text', '') for b in c if isinstance(b, dict))
             else: texts.append(str(c))
         elif block.get('type') == 'text': texts.append(block.get('text', ''))
-        elif block.get('type') == 'image_ref':
+        elif block.get('type') in _MEDIA_REFS:
             if texts: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
             blocks.append(block); texts = []
     if texts or not blocks: blocks.append({'type': 'text', 'text': '\n'.join(t for t in texts if t)})
@@ -164,9 +168,9 @@ def trim_messages_history(history, sess):
     cap = sess.context_win * 3
     target = int(cap * getattr(sess, 'trim_keep_rate', 0.6))
     kp = sess.trim_keep_prefix
-    try: import ga_images
+    try: import ga_media
     except ImportError: pass
-    else: ga_images.trim_images(history, kp)
+    else: ga_media.trim_media(history, kp)
     def cost(ms): return sum(_message_cost(m) for m in ms)
     compress_history_tags(history, interval=getattr(sess, 'cut_msg_interval', 7))
     STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
@@ -662,6 +666,10 @@ def _to_responses_input(messages):
                 if ptype == "text":
                     text = part.get("text", "")
                     if text: parts.append({"type": text_type, "text": text})
+                elif ptype == "input_audio" and role == "user":
+                    audio = part["input_audio"]
+                    mime = 'audio/ogg' if audio['format'] == 'opus' else 'audio/wav'
+                    parts.append({"type": "input_audio", "audio_url": f"data:{mime};base64," + audio["data"]})
                 elif ptype == "image_url":
                     url = (part.get("image_url") or {}).get("url", "")
                     if url and role != "assistant": parts.append({"type": "input_image", "image_url": url})
@@ -717,7 +725,7 @@ def _msgs_claude2oai(messages, gemini=False):
                     src = b.get("source") or {}
                     if src.get("type") == "base64" and src.get("data"):
                         text_parts.append({"type": "image_url", "image_url": {"url": f"data:{src.get('media_type', 'image/png')};base64,{src.get('data', '')}"}})
-                elif b.get("type") == "image_url": text_parts.append(b)
+                elif b.get("type") in ("image_url", "input_audio"): text_parts.append(b)
                 elif b.get("type") == "text" and b.get("text"): text_parts.append({"type": "text", "text": b.get("text", "")})
             if text_parts: result.append({"role": "user", "content": text_parts})
         else: result.append(msg)
@@ -813,7 +821,7 @@ def _ensure_thinking_blocks(messages, model):
         if not has_thinking: m["content"] = [{"type": "thinking", "thinking": "...", "signature": "placeholder"}, *c]
     return messages
 
-def _fix_messages(messages):
+def _fix_messages(messages, *, allow_audio=False):
     if not messages: return messages
     W = lambda c: c if isinstance(c, list) else [{"type": "text", "text": str(c)}]
     merged = []
@@ -844,7 +852,10 @@ def _fix_messages(messages):
                 tid = b.get('tool_use_id') if isinstance(b, dict) and b.get('type') == 'tool_result' else None
                 if tid and tid in prev_uses and tid not in got: got[tid] = b
                 elif isinstance(b, dict) and b.get('type') == 'tool_result': rest.append({"type": "text", "text": str(b.get('content', ''))})
-                elif isinstance(b, dict) and b.get('type') == 'image_ref': rest.append(image_block(b, expand=True))
+                elif isinstance(b, dict) and b.get('type') in _MEDIA_REFS:
+                    if b['type'] == 'audio_ref' and not allow_audio:
+                        rest.append({'type': 'text', 'text': '[Audio unavailable: unsupported backend]'})
+                    else: rest.append(media_block(b, expand=True))
                 else: rest.append(b)
             m['content'] = [got.get(u) or {"type": "tool_result", "tool_use_id": u, "content": "(error)"} for u in prev_uses] + rest
             prev_uses = []
@@ -857,6 +868,7 @@ def _cc_system(system, compat='off'):  # off | simple | half(未来 full)
     return b + ([{"type": "text", "text": system}] if system else [])
 
 class NativeClaudeSession(BaseSession):
+    accepts_audio = False
     native_ua = "claude-cli/2.1.280 (native, cli)"
     def __init__(self, cfg):
         super().__init__(cfg)
@@ -950,9 +962,13 @@ class NativeClaudeSession(BaseSession):
         return MockResponse(thinking, content, tool_calls, raw)
 
 class NativeOAISession(NativeClaudeSession):
+    @property
+    def accepts_audio(self):
+        return bool(re.search(r'(?:^|[^a-z0-9])gpt(?=$|[^a-z])', self.model or '', re.I))
+
     native_ua = f"codex_exec/0.172.0 ({_CODEX_UA_OS}) unknown (codex_exec; 0.172.0)"
     def raw_ask(self, messages):
-        messages = _fix_messages(messages)
+        messages = _fix_messages(messages, allow_audio=self.accepts_audio)
         messages = _ensure_thinking_blocks(messages, self.model)
         gemini = self.api_mode == "chat_completions" and "gemini" in self.model.lower()
         return (yield from _openai_stream(self, _msgs_claude2oai(messages, gemini), gemini))
@@ -1076,6 +1092,8 @@ class MixinSession:
     def current(self): return self._sessions[self._cur_idx]
     @property
     def current_name(self): return self.current.name
+    @property
+    def accepts_audio(self): return self._sessions[self._pick()].accepts_audio
     def __getattr__(self, name): return getattr(self.current, name)
     def __setattr__(self, name, value):
         sessions = self.__dict__.get('_sessions')
@@ -1177,8 +1195,18 @@ class NativeToolClient:
             if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": ""})
         self._pending_tool_ids = []
         # Filter whitespace-only text blocks that cause 400 on strict API proxies
-        filtered_content = [image_block(c['source'] if isinstance(c.get('source'), dict) else {}) if c.get('type') == 'image' else c
-                            for c in combined_content if c.get('type') in ('image', 'image_ref') or c.get('text', '').strip()]
+        filtered_content = []
+        for c in combined_content:
+            kind = c.get('type')
+            if kind in ('audio_ref', 'input_audio', 'audio') and not self.backend.accepts_audio: continue
+            if kind == 'input_audio':
+                audio = c.get('input_audio') or {}
+                c = media_block({'type': 'base64', 'data': audio.get('data')}, 'audio')
+            elif kind in ('image', 'audio'):
+                # Never interpret untrusted wire content as a local file path.
+                c = media_block(c['source'] if isinstance(c.get('source'), dict) else {}, kind)
+            elif kind not in _MEDIA_REFS and not c.get('text', '').strip(): continue
+            filtered_content.append(c)
         final_content = tool_result_blocks + filtered_content
         if not final_content: final_content = [{"type": "text", "text": "."}]
         merged = {"role": "user", "content": final_content}

@@ -142,9 +142,11 @@ class GenericAgent:
             try: sess.active_response.close()
             except Exception: pass
             
-    def put_task(self, query, source="user", images=None):
+    def put_task(self, query, source="user", images=None, *, media=None):
+        """media: ordered native text and media_block(...) blocks following the query."""
         display_queue = queue.Queue()
-        self.task_queue.put({"query": query, "source": source, "images": images or [], "output": display_queue})
+        self.task_queue.put({"query": query, "source": source, "images": images or [],
+                             "media": media or [], "output": display_queue})
         return display_queue
 
     # i know it is dangerous, but raw_query is dangerous enough it doesn't enlarge
@@ -198,9 +200,10 @@ class GenericAgent:
                     self.llmclient.backend.stream = False
                     self.llmclient.backend.read_timeout = max(self.llmclient.backend.read_timeout, 1200)
                 initial = None
-                if task.get('images') and isinstance(self.llmclient, NativeToolClient):
-                    from llmcore import image_block
-                    initial = [{'type': 'text', 'text': raw_query}, *map(image_block, task['images'])]
+                if (task.get('images') or task.get('media')) and isinstance(self.llmclient, NativeToolClient):
+                    from llmcore import media_block
+                    initial = [{'type': 'text', 'text': raw_query}, *map(media_block, task.get('images', [])),
+                               *task.get('media', [])]
                 gen = agent_runner_loop(self.llmclient, sys_prompt, raw_query, handler, TOOLS_SCHEMA,
                                         max_turns=180, verbose=self.verbose, yield_info=True, initial_user_content=initial)
                 for chunk in gen:

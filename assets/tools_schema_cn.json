@@ -11,7 +11,7 @@
   }},
   {"type": "function", "function": {
     "name": "file_read",
-    "description": "读取文件内容。建议在修改文件前先读取，以确保获取最新的上下文和行号。支持分页读取或关键字搜索",
+    "description": "读取文本、图片或音频（WAV、MP3、M4A、FLAC、AAC、Ogg、Opus、WebM）。建议在修改文件前先读取，以确保获取最新的上下文和行号。文本支持分页读取或关键字搜索",
     "parameters": {"type": "object", "properties": {
       "path": {"type": "string", "description": "文件相对或绝对路径"},
       "start": {"type": "integer", "description": "起始行号（从 1 开始）"},

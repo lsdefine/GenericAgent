@@ -141,7 +141,9 @@ def _launch(path, audio, demo, video):
     if sys.platform == 'darwin':
         # Both GA and the stop button can write q directly to FFmpeg's stdin.
         try:
-            panel = subprocess.Popen([PANEL, path] + (['--demo'] if demo else []),
+            flags = ['--demo'] if demo else []
+            if video != 'screen': flags.append('--camera')
+            panel = subprocess.Popen([PANEL, path] + flags,
                                      stdin=subprocess.DEVNULL, stdout=proc.stdin)
         except OSError:
             proc.kill()
@@ -165,7 +167,7 @@ def attach(handler, *, video='screen', audio='default', demo=False):
             raise RuntimeError('Stop the current Live before switching sources')
         return hooks[key].path
     try:
-        ga_media._ffmpeg()
+        ffmpeg = ga_media._ffmpeg()
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
@@ -181,8 +183,21 @@ def attach(handler, *, video='screen', audio='default', demo=False):
 
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
+        preview = None
+        thumb = path.with_suffix('.jpg') if panel and video != 'screen' else None
         while not handler.code_stop_signal and not done.wait(0.25):
             if proc.poll() is not None or (panel and panel.poll() is not None): break
+            if thumb and preview is None and path.exists():
+                # Follow the recording, not the device. Replace one thumbnail atomically.
+                try:
+                    preview = subprocess.Popen([
+                        ffmpeg, '-nostdin', '-loglevel', 'quiet', '-follow', '1',
+                        '-rw_timeout', '5000000', '-analyzeduration', '100000', '-threads', '1',
+                        '-f', 'mpegts', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
+                        '-vf', 'scale=320:360:force_original_aspect_ratio=decrease',
+                        '-update', '1', '-atomic_writing', '1', str(thumb)])
+                except OSError:
+                    thumb = None  # Preview is optional; keep recording.
         if proc.poll() is None:
             try: proc.communicate(b'q\n', timeout=5)
             except subprocess.TimeoutExpired:
@@ -191,6 +206,11 @@ def attach(handler, *, video='screen', audio='default', demo=False):
         if panel and panel.poll() is None:
             panel.terminate()
             panel.wait()
+        if preview:
+            preview.terminate()
+            preview.wait()
+            try: thumb.unlink(missing_ok=True)
+            except OSError: pass
         # Keep the tail for the next turn unless the task itself was cancelled.
         while not handler.code_stop_signal and not done.wait(0.25): pass
         close()

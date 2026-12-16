@@ -547,7 +547,7 @@ class GenericAgentHandler(BaseHandler):
         path = os.path.join(script_dir, 'memory', 'memory_management_sop.md')
         if os.path.exists(path): result = 'This is L0:\n' + file_read(path, show_linenos=False)
         else: result = "Memory Management SOP not found. Do not update memory."
-        if len(load_L1()) > L1_LIMIT: result += ' L1 too long. Trim per L0.'
+        if len(load_L1()) > L1_LIMIT: result += ' L1 too long. Follow L0 to condense it.'
         if self.current_turn < 10: result, prompt = 'start_long_term_update is only used after completing a long turn task!', '\n'
         return StepOutcome(result, next_prompt=prompt)
 

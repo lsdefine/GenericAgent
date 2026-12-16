@@ -9,7 +9,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from agent_loop import BaseHandler, StepOutcome, json_default
 script_dir = os.path.dirname(os.path.abspath(__file__))
 L1_FILE, L1_GROWTH, L1_LIMIT = 'global_mem_insight.txt', 20, 5000
-L1_WARN = f'[!] L1 仅索引，限 file_patch：单次最多 +{L1_GROWTH}，总计 {L1_LIMIT} 字符。'
+L1_WARN = '[!] L1: index only. Prefer merging or cutting. Add as little as possible. Use file_patch only.'
 
 def safe_print(*args, **kwargs):
     try: print(*args, **kwargs)
@@ -547,7 +547,7 @@ class GenericAgentHandler(BaseHandler):
         path = os.path.join(script_dir, 'memory', 'memory_management_sop.md')
         if os.path.exists(path): result = 'This is L0:\n' + file_read(path, show_linenos=False)
         else: result = "Memory Management SOP not found. Do not update memory."
-        if len(load_L1()) > L1_LIMIT: result += ' L1 过长，请按 L0 精简。'
+        if len(load_L1()) > L1_LIMIT: result += ' L1 too long. Trim per L0.'
         if self.current_turn < 10: result, prompt = 'start_long_term_update is only used after completing a long turn task!', '\n'
         return StepOutcome(result, next_prompt=prompt)
 

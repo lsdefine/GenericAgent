@@ -46,6 +46,10 @@ memory/*
 !memory/autonomous_operation_sop/**
 !memory/scheduled_task_sop.md
 
+# GA Live
+!memory/ga_live_sop.md
+!memory/toast.py
+
 # L4 session archiver (only the script, not archives)
 !memory/L4_raw_sessions/
 memory/L4_raw_sessions/*

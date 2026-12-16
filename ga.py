@@ -8,6 +8,8 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from agent_loop import BaseHandler, StepOutcome, json_default
 script_dir = os.path.dirname(os.path.abspath(__file__))
+L1_FILE, L1_GROWTH, L1_LIMIT = 'global_mem_insight.txt', 20, 5000
+L1_WARN = f'[!] L1 仅索引，限 file_patch：单次最多 +{L1_GROWTH}，总计 {L1_LIMIT} 字符。'
 
 def safe_print(*args, **kwargs):
     try: print(*args, **kwargs)
@@ -214,9 +216,14 @@ def file_patch(path: str, old_content: str, new_content: str):
         count = full_text.count(old_content)
         if count == 0: return {"status": "error", "msg": "old_content is not found. Suggestion: use file_read to check current file content, make more small patches. Don't huge overwrite (even with code)"}
         if count > 1: return {"status": "error", "msg": f"find {count} matches, unable to determine unique position. Provide a longer, more specific old_content to ensure uniqueness. Suggestion: include context lines to enhance features, or modify in smaller segments."}
+        is_l1 = L1_FILE in path.lower()
+        if is_l1:
+            delta = len(new_content) - len(old_content)
+            if delta > L1_GROWTH or (delta > 0 and len(full_text) + delta > L1_LIMIT):
+                return {"status": "error", "msg": L1_WARN}
         updated_text = full_text.replace(old_content, new_content)
         with open(path, 'w', encoding='utf-8', newline=_file_newline(path)) as f: f.write(updated_text)
-        return {"status": "success", "msg": "file patched successfully"}
+        return {"status": "success", "msg": "file patched successfully" + (" " + L1_WARN if is_l1 else "")}
     except Exception as e: return {"status": "error", "msg": str(e)}
 
 _read_dirs = set()
@@ -327,6 +334,7 @@ class GenericAgentHandler(BaseHandler):
             finally: os.chdir(old_cwd)
         else: result = yield from code_run(code, code_type, timeout, cwd, code_cwd=code_cwd, stop_signal=self.code_stop_signal, maxlen=maxlen, myprint=self.print)
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
+        if L1_FILE in code.lower(): next_prompt += "\n" + L1_WARN
         return StepOutcome(result, next_prompt=next_prompt)
     
     def do_ask_user(self, args, response):
@@ -400,8 +408,8 @@ class GenericAgentHandler(BaseHandler):
         mode = args.get("mode", "overwrite")  # overwrite/append/prepend
         action_str = {"prepend": "Prepending to", "append": "Appending to"}.get(mode, "Overwriting")
         yield f"[Action] {action_str} file: {os.path.basename(path)}\n"
-        if 'global_mem_insight.txt' in path:
-            return StepOutcome({"status": "error", "msg": "L1 must be patched carefully, no whole write! See template in assets/, the patch should be **short**, **literal** index, **general** enough to reuse next time in different context!"}, next_prompt="\n")
+        if L1_FILE in path.lower():
+            return StepOutcome({"status": "error", "msg": L1_WARN}, next_prompt="\n")
 
         def extract_robust_content(text):
             tags = re.findall(r"<file_content[^>]*>(.*?)</file_content>", text, re.DOTALL)
@@ -461,7 +469,8 @@ class GenericAgentHandler(BaseHandler):
         result = smart_format(result, max_str_len=maxlen, omit_str='\n\n[omitted long content]\n\n')
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
         log_memory_access(path)
-        if 'memory' in path or 'sop' in path: 
+        if L1_FILE in path.lower(): next_prompt += "\n" + L1_WARN
+        elif 'memory' in path or 'sop' in path:
             next_prompt += "\n[SYSTEM TIPS] 正在读取记忆或SOP文件，若决定按sop执行请提取sop中的关键点（特别是靠后的）update working memory."
         return StepOutcome(result, next_prompt=next_prompt)
     
@@ -538,7 +547,7 @@ class GenericAgentHandler(BaseHandler):
         path = os.path.join(script_dir, 'memory', 'memory_management_sop.md')
         if os.path.exists(path): result = 'This is L0:\n' + file_read(path, show_linenos=False)
         else: result = "Memory Management SOP not found. Do not update memory."
-        if (l1 := load_L1()) and len(l1) > 6000: result += 'L1 (insight or index) is too large, follow L0 and cleanup sop to fix it!'
+        if len(load_L1()) > L1_LIMIT: result += ' L1 过长，请按 L0 精简。'
         if self.current_turn < 10: result, prompt = 'start_long_term_update is only used after completing a long turn task!', '\n'
         return StepOutcome(result, next_prompt=prompt)
 
@@ -607,7 +616,7 @@ def get_global_memory():
     prompt = "\n"
     try:
         suffix = '_en' if os.environ.get('GA_LANG', '') == 'en' else ''
-        insight = load_L1()
+        insight = load_L1()[:L1_LIMIT]
         with open(os.path.join(script_dir, f'assets/insight_fixed_structure{suffix}.txt'), 'r', encoding='utf-8') as f: structure = f.read()
         prompt += f'cwd = {os.path.join(script_dir, "temp")} (./)\n'
         prompt += f"\n[Memory] (../memory)\n"

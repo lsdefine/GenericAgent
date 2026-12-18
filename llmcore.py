@@ -229,6 +229,7 @@ def _parse_claude_sse(resp_lines):
         except Exception as e:
             print(f"[SSE] JSON parse error: {e}, line: {data_str[:200]}")
             continue
+        if not isinstance(evt, dict): continue
         evt_type = evt.get("type", "")
         if evt_type == "message_start":
             usage = evt.get("message", {}).get("usage", {})
@@ -322,6 +323,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
             if data_str == "[DONE]": break
             try: evt = json.loads(data_str)
             except: continue
+            if not isinstance(evt, dict): continue
             etype = evt.get("type", "")
             if etype == "response.output_text.delta":
                 delta = evt.get("delta", "")
@@ -398,6 +400,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
             if data_str == "[DONE]": break
             try: evt = json.loads(data_str)
             except: continue
+            if not isinstance(evt, dict): continue
             ch = (evt.get("choices") or [{}])[0]
             delta = ch.get("delta") or {}
             if rc := delta.get("reasoning_content") or delta.get("reasoning", ""):

@@ -122,7 +122,7 @@ def snapshot(source, kind='image'):
         digest = hashlib.sha256(data).hexdigest()
         dest = CACHE / digest
         if dest.is_file():
-            os.utime(dest, follow_symlinks=False)
+            os.utime(dest, follow_symlinks=os.utime not in os.supports_follow_symlinks)
         else:
             CACHE.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as tmp:
@@ -150,7 +150,7 @@ def expand(ref):
                 # Keep active references alive without writing metadata every turn.
                 try:
                     if path.lstat().st_mtime < time.time() - 86400:
-                        os.utime(path, follow_symlinks=False)
+                        os.utime(path, follow_symlinks=os.utime not in os.supports_follow_symlinks)
                 except OSError:
                     pass
                 encoded = base64.b64encode(data).decode('ascii')

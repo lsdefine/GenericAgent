@@ -20,6 +20,21 @@ class MediaTests(unittest.TestCase):
         cache.start()
         self.addCleanup(cache.stop)
 
+    def test_touch_without_nofollow_support(self):
+        real = media.os.utime
+        def utime(path, *a, follow_symlinks=True, **k):
+            if not follow_symlinks: raise NotImplementedError('utime: follow_symlinks unavailable')
+            return real(path, *a, follow_symlinks=follow_symlinks, **k)
+        with patch.object(media.os, 'supports_follow_symlinks', set()), \
+                patch.object(media.os, 'utime', utime), \
+                patch.object(media, '_image', lambda d: (d, {'type': 'image_ref'})):
+            ref = media.snapshot(b'data')
+            self.assertEqual(media.snapshot(b'data'), ref)
+            path = media.CACHE / ref['sha256']
+            real(path, (0, 0))
+            self.assertEqual(media.expand(ref)['type'], 'image')
+            self.assertGreater(path.stat().st_mtime, 0)
+
     def test_optional_encoder(self):
         with patch.object(media, '_ffmpeg', side_effect=ImportError):
             error = media.snapshot(b'data', 'audio')

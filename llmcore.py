@@ -1194,7 +1194,7 @@ class NativeToolClient:
             if tool_use_id: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": tr.get("content", "")})
             else: combined_content = [{"type": "text", "text": f'<tool_result>{content}</tool_result>'}] + combined_content
         for tid in self._pending_tool_ids:
-            if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": ""})
+            if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": json.dumps({"status": "no_result", "detail": "previous turn produced no result for this tool call"}, ensure_ascii=False)})
         self._pending_tool_ids = []
         # Filter whitespace-only text blocks that cause 400 on strict API proxies
         filtered_content = []

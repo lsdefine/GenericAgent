@@ -133,7 +133,8 @@ def _launch(path, audio, demo, video):
         from .mac import PANEL
         if not PANEL.is_file():
             raise RuntimeError('Run python plugins/ga_live/mac.py [/path/to/ffmpeg-9.1] first')
-        env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
+        if not recorder.is_stream(video):  # bundled capture build has no network protocols
+            env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
     with path.with_suffix('.log').open('wb') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, env=env,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -156,10 +157,13 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     """Start once per task and return the recording path. Demo uses no devices.
 
     With explicit consent, video='camera' or a camera name replaces screen capture.
+    HTTP(S)/RTSP(S) video URLs are video-only; authenticate outside Live.
     Use audio='none' for silent video. On Linux select cameras by /dev/videoN.
     """
     if not isinstance(video, str) or not video.strip() or (demo and video != 'screen'):
         raise ValueError('Specify a video source or demo mode, not both')
+    if recorder.is_stream(video):
+        audio = 'none'
     hooks = vars(handler.parent).setdefault('_turn_end_hooks', {})
     key = ('ga_live', id(handler))
     if key in hooks:

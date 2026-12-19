@@ -43,9 +43,17 @@ def device_list(exe):
     return text, 0 if 'Immediate exit requested' in text else result.returncode
 
 
+def is_stream(source):
+    return source.lower().startswith(('http://', 'https://', 'rtsp://', 'rtsps://'))
+
+
 def inputs(fps, audio, demo, source='screen'):
     if not source.strip() or (demo and source != 'screen'):
         raise SystemExit('Specify a video source or --demo, not both')
+    if is_stream(source):
+        transport = ['-rtsp_transport', 'tcp'] if source.lower().startswith(('rtsp:', 'rtsps:')) else []
+        return [*transport, '-protocol_whitelist', 'http,https,tcp,tls,udp,rtp,crypto',
+                '-rw_timeout', '5000000', '-i', source]
     if demo:
         video = ['-re', '-f', 'lavfi', '-i', f'testsrc2=size=640x360:rate={fps}']
         sound = ['-re', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000']
@@ -97,7 +105,7 @@ def command(args):
     fps = str(args.fps)
     sources = inputs(fps, args.audio, args.demo, args.video)
     cmd = [ffmpeg(), '-hide_banner', '-n', *sources, '-map', '0:v:0']
-    if args.audio != 'none':
+    if args.audio != 'none' and not is_stream(args.video):
         track = '0:a:0' if sys.platform == 'darwin' and not args.demo else '1:a:0'
         cmd += ['-map', track, '-c:a', 'aac', '-ac', '1', '-ar', str(AUDIO_HZ), '-b:a', '40k']
     if args.seconds:
@@ -116,7 +124,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('output', nargs='?', type=Path, help='new local .ts file')
     parser.add_argument('--list', action='store_true', help='list input devices and exit')
-    parser.add_argument('--video', default='screen', help='screen, camera, or camera name (/dev/videoN on Linux)')
+    parser.add_argument('--video', default='screen', help='screen, camera, camera name (/dev/videoN on Linux), or HTTP(S)/RTSP(S) URL (video only)')
     parser.add_argument('--audio', default='default', help='audio input name, default, or none')
     parser.add_argument('--fps', type=int, default=5)
     parser.add_argument('--seconds', type=int, help='stop after this many seconds')

@@ -19,6 +19,7 @@ class BaseHandler:
         if tool_name in ('Bash', 'PowerShell'): tool_name, args = 'code_run', {**args, 'type': tool_name.lower(), 'script': args.get('command') or args.get('cmd') or args.get('script') or ''}
         method_name = f"do_{tool_name}"
         if hasattr(self, method_name):
+            if tool_name != 'no_tool' and hasattr(self, '_empty_ct'): self._empty_ct = 0   # 真实工具调用=有进展，重说预算归零
             args['_index'] = index; args['_tool_num'] = tool_num
             _hook('tool_before', locals())
             ret = yield from try_call_generator(getattr(self, method_name), args, response)

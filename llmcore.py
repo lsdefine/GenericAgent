@@ -307,14 +307,81 @@ def _try_parse_tool_args(raw):
 def _gemini_call_signature(tc):
     return ((tc.get("extra_content") or {}).get("google") or {}).get("thought_signature")
 
+# DSML (DeepSeek tool-call markup) leak guard.
+# Leaked shapes seen in the wild: '<|P|DSML|P|invoke ...>', '</|P|DSML|P| parameter>',
+# '</|P|DSML|P|tool_calls>', '<|DSML|parameter>'. P = ASCII bar / fullwidth bar / double bar.
+_DSML_WS = chr(32) + chr(9)
+_DSML_PIPES = chr(124) + chr(0xFF5C) + chr(0x2016)
+_DSML_TAG = '</?[' + _DSML_WS + ']*[' + _DSML_PIPES + ']{1,2}[' + _DSML_WS + ']*DSML[' + _DSML_WS + ']*[' + _DSML_PIPES + ']{1,2}[^>]{0,200}?>'
+_DSML_PATTERN = re.compile(_DSML_TAG, re.IGNORECASE)
+_DSML_LEAK = False  # latched while parsing one response; reset at the start of each parse
+
+def _strip_dsml_markers(text: str) -> str:
+    # Remove DSML markers that leak into content text (used both on streamed chunks and on the
+    # final assembled text). Handles the closing-tag variants that previously slipped through,
+    # e.g. '</|P|DSML|P| parameter>' and '<|P|DSML|P|invoke name="x">'.
+    # Latches _DSML_LEAK so callers can detect the leak even when payload text remains.
+    global _DSML_LEAK
+    if not text or 'DSML' not in text: return text
+    out = _DSML_PATTERN.sub('', text)
+    if out != text: _DSML_LEAK = True
+    return out
+
+def looks_like_leaked_call(text: str, tool_names=None) -> bool:
+    """True when the model wrote a tool call into content instead of the tool-call channel.
+
+    A native backend (NativeClaudeSession / NativeOAISession) sends tools through the API's
+    `tools` field, so a call-shaped tag inside content is never actionable: it never went
+    through schema validation, and its "arguments" are free text. Legacy text-protocol sessions
+    keep their own parser and do not call this. The engine must therefore retry such a turn
+    instead of parsing and executing it.
+
+    Only tags naming one of the actual tools count, and only when nothing meaningful follows
+    the tag, so ordinary prose/Markdown/HTML that happens to end a reply never trips the guard
+    (and quoting the markup inside code spans is not a leak either).
+    """
+    t = (text or '').rstrip()
+    if t.endswith('</summary>') or '<' not in t[-400:]: return False
+    names = [n for n in (tool_names or ()) if n]
+    if not names: return False
+    alt = '|'.join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    tail = t[-400:]
+    # nothing may follow the pseudo-call except the damaged quote seen in the wild ('<code_run">')
+    def _is_last(m): return tail[m.end():].strip(' \t\n\r"\'') == ''
+    for pat in (r'<\s*/?\s*(?:' + alt + r')\b[^>]{0,200}>',        # closed tag, optional junk before '>'
+                r'<\s*/?\s*(?:' + alt + r')[ \t]*["\']?$'):        # unterminated tag at the very end
+        for m in re.finditer(pat, tail, re.IGNORECASE):
+            if _is_last(m): return True
+    return False
+
+class _DsmlStreamFilter:
+    # Chunk-safe stripper: holds back a trailing '<...' without '>' so a marker split across
+    # SSE chunks is still removed (a plain per-chunk regex cannot see such a split tag).
+    _HOLD_MAX = 64
+    def __init__(self): self.buf = ''
+    def feed(self, chunk):
+        self.buf += chunk
+        cut = self.buf.rfind('<')
+        hold = ''
+        if cut >= 0 and '>' not in self.buf[cut:] and len(self.buf) - cut <= self._HOLD_MAX:
+            hold = self.buf[cut:]; self.buf = self.buf[:cut]
+        out = _strip_dsml_markers(self.buf); self.buf = hold
+        return out
+    def flush(self):
+        out = _strip_dsml_markers(self.buf); self.buf = ''
+        return out
+
 def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
     """Parse OpenAI SSE stream (chat_completions or responses API).
     Yields text chunks, returns list[content_block].
     content_block: {type:'text', text:str} | {type:'tool_use', id:str, name:str, input:dict}
     """
+    global _DSML_LEAK
+    _DSML_LEAK = False  # this parse latches leaks via _strip_dsml_markers
     content_text = ""
     if api_mode == "responses":
         seen_delta = False; fc_buf = {}; current_fc_idx = None; reasoning_text = ""
+        dsml_f = _DsmlStreamFilter()
         for line in resp_lines:
             if not line: continue
             line = line.decode('utf-8', errors='replace') if isinstance(line, bytes) else line
@@ -327,10 +394,10 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
             etype = evt.get("type", "")
             if etype == "response.output_text.delta":
                 delta = evt.get("delta", "")
-                if delta: seen_delta = True; content_text += delta; yield delta
+                if delta: seen_delta = True; content_text += delta; yield dsml_f.feed(delta)
             elif etype == "response.output_text.done" and not seen_delta:
                 text = evt.get("text", "")
-                if text: content_text += text; yield text
+                if text: content_text += text; yield dsml_f.feed(text)
             elif etype == "response.reasoning_text.delta":
                 delta = evt.get("delta", "")
                 if delta: reasoning_text += delta
@@ -377,9 +444,11 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 _raise_if_retryable_overload(emsg)
                 if emsg: content_text += f"!!!Error: {emsg}"; yield f"!!!Error: {emsg}"
                 break
+        if (rest := dsml_f.flush()):
+            content_text += rest; yield rest
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
-        if content_text: blocks.append({"type": "text", "text": content_text})
+        if content_text: blocks.append({"type": "text", "text": _strip_dsml_markers(content_text)})
         for idx in sorted(fc_buf):
             fc = fc_buf[idx]
             inps = _try_parse_tool_args(fc["args"])
@@ -392,6 +461,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
         tc_buf = {}  # index -> [{id, name, args}, ...]
         last_usage = None
         reasoning_text = ""
+        dsml_f = _DsmlStreamFilter()
         for line in resp_lines:
             if not line: continue
             line = line.decode('utf-8', errors='replace') if isinstance(line, bytes) else line
@@ -406,7 +476,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
             if rc := delta.get("reasoning_content") or delta.get("reasoning", ""):
                 reasoning_text += rc; yield rc
             if delta.get("content"):
-                text = delta["content"]; content_text += text; yield text
+                text = delta["content"]; content_text += text; yield dsml_f.feed(text)
             for tc in (delta.get("tool_calls") or []):
                 idx, tc_id, fn = tc.get("index", 0), tc.get("id") or "", tc.get("function") or {}
                 name = fn.get("name") or ""
@@ -424,9 +494,11 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
                 if gemini and (sig := _gemini_call_signature(tc)): cur["_gemini_signature"] = sig
             last_usage = evt.get("usage") or last_usage
         _record_usage(last_usage, api_mode)
+        if (rest := dsml_f.flush()):
+            content_text += rest; yield rest
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
-        if content_text: blocks.append({"type": "text", "text": content_text})
+        if content_text: blocks.append({"type": "text", "text": _strip_dsml_markers(content_text)})
         for tc in (c for idx in sorted(tc_buf) for c in tc_buf[idx]):
             inps = _try_parse_tool_args(tc["args"])
             for i, inp in enumerate(inps):
@@ -462,6 +534,8 @@ def _record_usage(usage, api_mode):
     STATS.update(inp=inp, cached=cached, out=out)
     
 def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
+    global _DSML_LEAK
+    _DSML_LEAK = False
     blocks = []
     if api_mode == "responses":
         _record_usage(data.get("usage") or {}, api_mode)
@@ -469,7 +543,8 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
             if item.get("type") == "message":
                 for p in (item.get("content") or []):
                     if p.get("type") in ("output_text", "text") and p.get("text"):
-                        blocks.append({"type": "text", "text": p["text"]}); yield p["text"]
+                        _txt = _strip_dsml_markers(p["text"])
+                        if _txt: blocks.append({"type": "text", "text": _txt}); yield _txt
             elif item.get("type") == "reasoning":
                 for p in (item.get("content") or []):
                     if p.get("type") in ("reasoning_text", "summary_text") and p.get("text"):
@@ -495,7 +570,7 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
         reasoning = msg.get("reasoning_content") or msg.get("reasoning", "")
         if reasoning:
             blocks.append({"type": "thinking", "thinking": reasoning})
-        content = msg.get("content", "")
+        content = _strip_dsml_markers(msg.get("content", ""))
         if content:
             blocks.append({"type": "text", "text": content}); yield content
         for tc in (msg.get("tool_calls") or []):
@@ -862,6 +937,16 @@ def _fix_messages(messages, *, allow_audio=False):
             m['content'] = [got.get(u) or {"type": "tool_result", "tool_use_id": u, "content": "(error)"} for u in prev_uses] + rest
             prev_uses = []
     for m in merged: m['content'] = [b for b in m['content'] if not (isinstance(b, dict) and b.get('type') == 'text' and not (b.get('text') or '').strip())] or [{"type": "text", "text": "."}]
+    # History hygiene: a session loaded from disk / an older build may still carry DSML
+    # markers inside assistant text.  Scrub them here (non-latching: never touches the
+    # per-parse _DSML_LEAK latch used by the leak guard) so a polluted history cannot
+    # keep teaching the model the broken shape.
+    for m in merged:
+        if m['role'] != 'assistant': continue
+        for b in m['content']:
+            if isinstance(b, dict) and b.get('type') == 'text':
+                t = b.get('text') or ''
+                if 'DSML' in t: b['text'] = _DSML_PATTERN.sub('', t)
     return merged
 
 def _cc_system(system, compat='off'):  # off | simple | half(未来 full)
@@ -998,6 +1083,7 @@ class MockResponse:
         self.thinking = thinking; self.content = content          
         self.tool_calls = tool_calls; self.raw = raw
         self.stop_reason = 'tool_use' if tool_calls else stop_reason
+        self.dsml_leak = _DSML_LEAK  # latched by _strip_dsml_markers while parsing this response
     def __repr__(self):    
         return f"<MockResponse thinking={bool(self.thinking)}, content='{self.content}', tools={bool(self.tool_calls)}>"
 
@@ -1171,6 +1257,7 @@ class NativeToolClient:
         self.backend.system = self._thinking_prompt()
         self.name = self.backend.name
         self._pending_tool_ids = []
+        self._hist_len_before_ask = None  # history length before this turn's ask(), for DSML rewind
         self.log_path = None
     def set_system(self, extra_system):
         combined = f"{extra_system}\n\n{self._thinking_prompt()}" if extra_system else self._thinking_prompt()
@@ -1214,6 +1301,7 @@ class NativeToolClient:
         merged = {"role": "user", "content": final_content}
         prompt_raw = '{"role": "user", "content": [\n' + ",\n".join(json.dumps(b, ensure_ascii=False) for b in final_content) + "]}"
         _write_llm_log('Prompt', prompt_raw, self.log_path)
+        self._hist_len_before_ask = len(getattr(self.backend, 'history', None) or [])
         gen = self.backend.ask(merged)
         try:
             while True: 
@@ -1222,6 +1310,33 @@ class NativeToolClient:
         if resp: _write_llm_log('Response', resp.raw, self.log_path, model=self.backend.model)
         if resp and hasattr(resp, 'tool_calls') and resp.tool_calls: self._pending_tool_ids = [tc.id for tc in resp.tool_calls]
         return resp
+
+    def rewind_leaked_turn(self):
+        """Undo the assistant message this turn's ask() appended, for DSML leak recovery.
+
+        Why: a leaked DSML pseudo-call is stripped of its markers by the parser, but the
+        *parameter payload* between them survives as plain text.  Once that message sits in
+        history the model reads it as its own prior output and keeps re-emitting the same
+        broken shape next turn -- a prion-like self-infection.  Dropping the message we just
+        wrote puts history back where it was before the bad turn, so the retry starts clean.
+
+        Only the assistant messages appended since this turn's ask() started are removed (the
+        user prompt is kept so the retry still knows the task), and never a message carrying a
+        real tool_use (its tool_result pairing must stay intact).
+        Returns True when something was dropped.
+        """
+        hist = getattr(self.backend, 'history', None)
+        base = getattr(self, '_hist_len_before_ask', None)
+        if not isinstance(hist, list) or not isinstance(base, int) or len(hist) <= base: return False
+        victims = [i for i in range(base, len(hist)) if isinstance(hist[i], dict) and hist[i].get('role') == 'assistant']
+        if not victims: return False
+        def _has_tool(m):
+            c = m.get('content')
+            return isinstance(c, list) and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in c)
+        if any(_has_tool(hist[i]) for i in victims): return False
+        for i in reversed(victims): del hist[i]
+        print(f'[DSML] rewound {len(victims)} assistant message(s) injected by the leaked pseudo-call.')
+        return True
 
 def resolve_session(cfg_name, cfg=None):
     if cfg is None: cfg = reload_mykeys()[0].get(cfg_name)

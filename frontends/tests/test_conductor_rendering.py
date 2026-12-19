@@ -56,6 +56,24 @@ def test_paged_history_follow_read_and_reconnect(page):
     }""")
 
 
+def test_history_navigation_round_trips_a_partial_oldest_page(page):
+    ranges = page.evaluate("""() => {
+      const el = document.createElement('div');
+      document.body.append(el);
+      const feed = createFeed(el, messageNode, item => item.id);
+      feed.snapshot(Array.from({length: 101}, (_, i) =>
+        ({id: 'p' + i, role: 'conductor', msg: 'message ' + (i + 1)})));
+      feed.render();
+      const nav = el.previousElementSibling;
+      const [older, newer] = nav.querySelectorAll('button');
+      const range = () => nav.querySelector('span').textContent;
+      const click = button => { button.click(); feed.render(); return range(); };
+      return [range(), click(older), click(older), click(older), click(newer), click(newer)];
+    }""")
+    assert ranges == ['52–101 / 101', '2–51 / 101', '1–1 / 101',
+                      '1–1 / 101', '2–51 / 101', '52–101 / 101']
+
+
 def test_card_identity_and_lazy_logs(page):
     result=page.evaluate("""() => {
       const cards=[{id:'a',status:'running',reply:'one'},{id:'b',status:'idle',reply:'two'}];

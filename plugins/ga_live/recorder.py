@@ -51,9 +51,10 @@ def inputs(fps, audio, demo, source='screen'):
     if not source.strip() or (demo and source != 'screen'):
         raise SystemExit('Specify a video source or --demo, not both')
     if is_stream(source):
-        transport = ['-rtsp_transport', 'tcp'] if source.lower().startswith(('rtsp:', 'rtsps:')) else []
+        rtsp = source.lower().startswith(('rtsp:', 'rtsps:'))
+        transport = ['-rtsp_transport', 'tcp'] if rtsp else []
         return [*transport, '-protocol_whitelist', 'http,https,tcp,tls,udp,rtp,crypto',
-                '-rw_timeout', '5000000', '-i', source]
+                '-timeout' if rtsp else '-rw_timeout', '5000000', '-i', source]
     if demo:
         video = ['-re', '-f', 'lavfi', '-i', f'testsrc2=size=640x360:rate={fps}']
         sound = ['-re', '-f', 'lavfi', '-i', 'sine=frequency=880:sample_rate=48000']

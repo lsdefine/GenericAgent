@@ -132,5 +132,6 @@ web_execute_js script='{"cmd": "batch", "commands": [...]}'
 web_scan失败时按序排查（自动检测优先，用户参与放最后）：
 ①浏览器没开？→检查浏览器进程是否在跑(tasklist/ps)，没有则启动并打开正常URL（⚠about:blank等内部页不加载扩展）
 ②WS后台挂了？→本机18766端口没监听即dead→手动**后台持续运行**`from TMWebDriver import TMWebDriver; TMWebDriver()`起master
-③查Chrome配置 `extensions.settings` 的 `tmwd_cdp_bridge` 实装路径（本机 `~/GenericAgent/assets/tmwd_cdp_bridge`，非开发仓；reload只重读实装副本）；缺失→web_setup_sop
-④仅旧后台页超时→短暂激活再测并恢复前台；JSON命令无ACK不代表未送达。仍连不上→请用户协助
+③扩展没装？→读Chrome用户目录下`Secure Preferences`→`extensions.settings`中找`path`含`tmwd_cdp_bridge`的条目
+  找到→扩展已装，排查其他原因；没找到→走web_setup_sop
+④以上都正常仍连不上→请求用户协助

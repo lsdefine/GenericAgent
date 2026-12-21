@@ -497,10 +497,35 @@ class GenericAgentHandler(BaseHandler):
         #next_prompt += '\n[SYSTEM TIPS] 此函数一般在任务开始或中间时调用，如果任务已成功完成应该是start_long_term_update用于结算长期记忆。\n'
         return StepOutcome({"result": "working key_info updated"}, next_prompt=next_prompt)
 
+    _RETRY_BUDGET = 5   # 连续"回复不可用"（空响应/坏标签/被截断）的最大重说次数；一次真实工具调用后归零
+
     def _retry_or_exit(self, prompt):
         self._empty_ct = getattr(self, '_empty_ct', 0) + 1
-        if self._empty_ct >= 3: return StepOutcome({}, should_exit=True)
+        if self._empty_ct >= self._RETRY_BUDGET:
+            return StepOutcome(f"[Error] The model produced {self._empty_ct} unusable replies in a row "
+                               f"(no tool call, blank, truncated, or the tool call written as text). "
+                               f"This turn was aborted -- retry the message, or switch to a model that "
+                               f"supports native tool calling.", next_prompt=None)
         return StepOutcome({}, next_prompt=prompt)
+
+    def _retry(self, prompt):
+        '''`_retry_or_exit` 的生成器版本：用于 do_no_tool 内部，预算耗尽时让错误文本真的
+        出现在输出里（只写进 StepOutcome.data 的话，no_tool 分支不会把它渲染给用户）。'''
+        out = self._retry_or_exit(prompt)
+        if out.next_prompt is None: yield '\n' + str(out.data) + '\n'
+        return out
+
+    def _rewind_leaked_turn(self, response):
+        '''伪调用留在历史里，模型会把它当自己的上轮输出继续模仿（朊病毒效应）。
+        把本轮 ask() 刚写入 history 的那条 assistant 消息整条退回，让重说从干净历史开始。'''
+        if getattr(response, 'tool_calls', None): return False
+        fn = getattr(getattr(self.parent, 'llmclient', None), 'rewind_leaked_turn', None)
+        if not callable(fn): return False
+        try: return bool(fn())
+        except Exception: return False
+
+    def _tool_names(self):
+        return {n[3:] for n in dir(self) if n.startswith('do_')} - {'no_tool'}
 
     def do_no_tool(self, args, response):
         '''这是一个特殊工具，由引擎自主调用，不要包含在TOOLS_SCHEMA里。
@@ -510,14 +535,22 @@ class GenericAgentHandler(BaseHandler):
         thinking = getattr(response, 'thinking', '') or ""
         if not response or (not content.strip() and not thinking.strip()):
             yield "[Warn] LLM returned an empty response. Retrying...\n"
-            return self._retry_or_exit("[ERROR] Blank response, regenerate and tooluse")
+            return (yield from self._retry("[ERROR] Blank response, regenerate and tooluse"))
         if '[!!! 流异常中断' in content[-100:] or '!!!Error:' in content[50:][-100:] or (content.endswith('</summary>') and len(content) < 100):
-            return self._retry_or_exit("[ERROR] Incomplete response. Regenerate and tooluse.")
+            return (yield from self._retry("[ERROR] Incomplete response. Regenerate and tooluse."))
+        # 模型没走 tool-call 通道，把调用写成了文本标记：'<code_run">'、完整
+        # '<code_run>…</code_run>'、或各种 DSML 变体。native 后端的工具只经 API 的 tools 字段
+        # 下发，文本里的伪调用从未过 schema 校验、参数还是自由文本 —— 一律不解析、不执行，
+        # 回滚这一轮被污染的 assistant 消息再让它重说。（非 native 的文本协议会话有自己的
+        # 解析器，不走这里。）
+        from llmcore import looks_like_leaked_call
         tail = content.rstrip()[-50:]
-        if 'DSML' in tail or (tail.endswith('>') and not tail.rstrip().endswith('</summary>')):
-            return self._retry_or_exit("[ERROR] No tool was called and the response ended with DSML or an XML-like tag. If action is needed, use proper tool calls; otherwise, finish with a plain-language explanation rather than a tag.")
+        if 'DSML' in tail or getattr(response, 'dsml_leak', False) or looks_like_leaked_call(content, self._tool_names()):
+            yield "[Warn] The tool call came back as text markup instead of a real call; rewinding this turn and asking again.\n"
+            self._rewind_leaked_turn(response)
+            return (yield from self._retry("[ERROR] No tool was called: the reply described or wrote a tool call as text instead of using the tool-call channel. Regenerate the turn and call the tool normally; if no tool is needed, answer in plain language."))
         if 'max_tokens !!!]' in content[-100:]:
-            return self._retry_or_exit("[ERROR] max_tokens limit reached. Use multi small steps to do it.")
+            return (yield from self._retry("[ERROR] max_tokens limit reached. Use multi small steps to do it."))
         
         # 2. 检测"包含较大代码块但未调用工具"的情况
         # 关键特征：恰好1个大代码块 + 代码块直接结尾（后面只有空白）

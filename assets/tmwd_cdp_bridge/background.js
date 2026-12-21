@@ -140,13 +140,16 @@ async function handleBatch(msg, sender) {
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
+  let attached = false;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
+    attached = true;
     const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+    attached = false;
     await chrome.debugger.detach({ tabId });
     return { ok: true, data: result };
   } catch (e) {
-    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+    if (attached) try { await chrome.debugger.detach({ tabId }); } catch (_) {}
     return { ok: false, error: e.message };
   }
 }
@@ -299,11 +302,14 @@ async function handleWsExec(data) {
     if (res && !res.ok && res.csp) {
       console.log('[TMWD-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
+      let attached = false;
       try {
         await chrome.debugger.attach({ tabId }, '1.3');
+        attached = true;
         const cdpRes = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
           expression: wrappedCode, awaitPromise: true, returnByValue: true
         });
+        attached = false;
         await chrome.debugger.detach({ tabId });
         if (cdpRes.exceptionDetails) {
           const desc = cdpRes.exceptionDetails.exception?.description || 'CDP Error';
@@ -312,7 +318,7 @@ async function handleWsExec(data) {
           res = cdpRes.result.value;
         }
       } catch (cdpErr) {
-        try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+        if (attached) try { await chrome.debugger.detach({ tabId }); } catch (_) {}
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
     }

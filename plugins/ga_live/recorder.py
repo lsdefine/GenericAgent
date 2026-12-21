@@ -105,6 +105,7 @@ MAX_EDGE = 1024  # Limit Live frames without reducing ordinary screenshot resolu
 def command(args):
     fps = str(args.fps)
     sources = inputs(fps, args.audio, args.demo, args.video)
+    if sys.platform == 'darwin' and is_stream(args.video) and args.audio != 'none': sources = ['-use_wallclock_as_timestamps', '1', *sources, '-f', 'avfoundation', '-i', f'none:{args.audio}', '-map', '1:a', '-c:a', 'aac', '-af', 'aresample=24000:async=1000']
     cmd = [ffmpeg(), '-hide_banner', '-n', *sources, '-map', '0:v:0']
     if args.audio != 'none' and not is_stream(args.video):
         track = '0:a:0' if sys.platform == 'darwin' and not args.demo else '1:a:0'

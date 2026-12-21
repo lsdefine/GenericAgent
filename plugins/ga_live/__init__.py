@@ -162,7 +162,7 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     """
     if not isinstance(video, str) or not video.strip() or (demo and video != 'screen'):
         raise ValueError('Specify a video source or demo mode, not both')
-    if recorder.is_stream(video):
+    if recorder.is_stream(video) and sys.platform != 'darwin':
         audio = 'none'
     hooks = vars(handler.parent).setdefault('_turn_end_hooks', {})
     key = ('ga_live', id(handler))

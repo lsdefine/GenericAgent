@@ -281,7 +281,7 @@ async function handleWsExec(data) {
   const onCreated = (tab) => { newTabIds.add(tab.id); };
   chrome.tabs.onCreated.addListener(onCreated);
   try {
-    let res;
+    let res, extra_info;
     try {
       const result = await chrome.scripting.executeScript({
         target: { tabId },
@@ -300,6 +300,7 @@ async function handleWsExec(data) {
     }
     // CDP fallback for CSP-restricted pages
     if (res && !res.ok && res.csp) {
+      extra_info = 'Fell back to CDP.';
       console.log('[TMWD-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
       let attached = false;
@@ -331,10 +332,10 @@ async function handleWsExec(data) {
       try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
     }
     if (res?.ok) {
-      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));
+      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs, extra_info }));
     } else {
       console.log(res);
-      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs }));
+      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs, extra_info }));
     }
   } catch (e) {
     ws.send(JSON.stringify({ type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } }));
@@ -380,7 +381,9 @@ function connectWS() {
           // Custom protocol message → route to handleExtMessage
           if (code.tabId === undefined && data.tabId !== undefined) code.tabId = data.tabId;
           const res = await handleExtMessage(code, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          const usesCDP = code.cmd === 'cdp' || (code.cmd === 'batch' && Array.isArray(code.commands) && code.commands.some(c => c?.cmd === 'cdp'));
+          const extra_info = usesCDP ? "Most operations don't need CDP. Prefer regular JS." : undefined;
+          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error, extra_info }));
         } else if (typeof code === 'string') {
           // Plain JS code
           await handleWsExec(data);

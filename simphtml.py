@@ -660,8 +660,10 @@ def get_temp_texts(driver):
         return []
     
 import time, re, os
-def get_main_block(driver, extra_js="", text_only=False): 
-    page = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});").get('data', '')
+def get_main_block(driver, extra_js="", text_only=False, info=None):
+    response = driver.execute_js(f"{extra_js}\n{js_optHTML}\nreturn optHTML({str(text_only).lower()});")
+    if info is not None and response.get('extra_info'): info['extra_info'] = response['extra_info']
+    page = response.get('data', '')
     if text_only:
         page = re.sub(r' {2,}', ' ', page)           # 连续空格→单空格
         page = re.sub(r'^ +', '', page, flags=re.M)   # 去行首空格
@@ -702,9 +704,12 @@ def find_changed_elements(before_html, after_html):
         result["top_change"] = h if len(h) <= 2000 else h[:2000] + '...[TRUNCATED]'
     return result
 
-def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False):
-    if cutlist: rr = driver.execute_js(js_findMainList + "return findMainList(document.body);").get('data', [])
-    page = get_main_block(driver, extra_js=extra_js, text_only=text_only)
+def get_html(driver, cutlist=False, maxchars=35000, instruction="", extra_js="", text_only=False, info=None):
+    if cutlist:
+        response = driver.execute_js(js_findMainList + "return findMainList(document.body);")
+        if info is not None and response.get('extra_info'): info['extra_info'] = response['extra_info']
+        rr = response.get('data', [])
+    page = get_main_block(driver, extra_js=extra_js, text_only=text_only, info=info)
     if text_only: return page
     soup = optimize_html_for_tokens(page)
     for div in soup.select('div[data-tag="iframe"]'):
@@ -831,6 +836,7 @@ def execute_js_rich(script, driver, no_monitor=False):
         if response.get('closed', 0) == 1: reloaded = True
         time.sleep(1) 
     except Exception as e:
+        if getattr(e, 'extra_info', None): response['extra_info'] = e.extra_info
         error = e.args[0] if e.args else str(e)
         if isinstance(error, dict): error.pop('stack', None)
         error_msg = str(error)
@@ -840,6 +846,7 @@ def execute_js_rich(script, driver, no_monitor=False):
         "js_return": result,
         "tab_id": driver.default_session_id
     }  
+    if response.get('extra_info'): rr['extra_info'] = response['extra_info']
     if reloaded: rr['reloaded'] = reloaded
     if response.get('newTabs'): rr['newTabs'] = response['newTabs']
     else:

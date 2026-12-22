@@ -775,7 +775,10 @@ def smart_truncate(soup, budget, _depth=0):
     total = len(str(soup))
     if total <= budget: return soup
     kids = [(c, len(str(c))) for c in soup.children if c.name and not (c.string and '[FAKE ELEMENT]' in c.string)]
-    if not kids: return soup
+    if not kids:
+        if soup.find(recursive=False) is None and soup.get_text():
+            cut(soup, budget)
+        return soup
     selflen = total - sum(l for _, l in kids)
     remaining_budget = max(budget - selflen, 0)
     tag = getattr(soup, 'name', '?')

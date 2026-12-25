@@ -1,5 +1,6 @@
 import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy, platform
 from datetime import datetime
+from collections import defaultdict
 from contextvars import ContextVar
 from contextlib import contextmanager
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -155,23 +156,18 @@ def _sanitize_leading_user_msg(msg):
     msg['content'] = blocks
     return msg
 
-_recording = ContextVar('llm_recording', default=True)
-
-def recording():
-    return _recording.get()
+STATS = defaultdict(int)  # Legacy callers only; live stats belong to each session.
+_silent = ContextVar('llm_silent', default=False)
 
 @contextmanager
-def request_scope(*, record=True):
-    """Wrap request execution (including stream consumption). Nested scopes inherit silence."""
-    token = _recording.set(record and recording())
-    try:
-        yield
-    finally:
-        _recording.reset(token)
+def silent():
+    token = _silent.set(True)
+    try: yield
+    finally: _silent.reset(token)
 
 _oldprint = print
 def safeprint(*argv):
-    if not recording(): return
+    if _silent.get(): return
     try: _oldprint(*argv)
     except OSError: pass
 print = safeprint
@@ -1055,7 +1051,7 @@ def _ensure_text_block(blocks, streamed=False):
     return None if match and streamed else txt
 
 def _write_llm_log(label, content, log_path=None, model=''):
-    if log_path is False or not recording(): return
+    if log_path is False or _silent.get(): return
     if not log_path:
         log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f'temp/model_responses/model_responses_{os.getpid()}.txt')
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)

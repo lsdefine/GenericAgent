@@ -4,7 +4,7 @@
 - 主 agent backend.history 零写入；不入 task_queue
 - 答案 → display_queue 'done'（install 路径）或同步 return（frontend 路径）
 
-复用 backend.raw_ask + make_messages，不新建 LLM 实例。
+复用当前模型的配置，旁路请求不改写主会话。
 """
 from __future__ import annotations
 import copy, os, threading, time
@@ -58,32 +58,20 @@ def _help_text():
             '行为：抓取当前对话上下文 → 单轮纯文本作答（无工具）→ 主 agent 历史不变。')
 
 
-def _snapshot_history(backend):
-    """Lock + deepcopy: defends against concurrent compress_history_tags mutating inner blocks."""
+def side_ask(backend, prompt, *, deadline=None, after_reply=False, **options):
+    """One turn on a snapshot. Copy the active transport, not the mixin's routing state."""
+    side = copy.copy(getattr(backend, 'current', backend))
     with backend.lock:
-        return copy.deepcopy(list(backend.history))
-
-
-def _build_wire(backend, history, sidequest_msg):
-    """history + sidequest → wire-format. Dispatches: BaseSession subclasses → make_messages,
-    Native* → raw pairs (raw_ask runs _fix/_drop/_ensure transforms itself)."""
-    msgs = history + [sidequest_msg]
-    if hasattr(backend, 'make_messages'):
-        return backend.make_messages(msgs)
-    return [{"role": m["role"], "content": list(m.get("content", []))} for m in msgs]
-
-
-def _ask(agent, question, deadline):
-    """One-shot raw_ask against current backend; never mutates backend.history."""
-    backend = agent.llmclient.backend
-    user_msg = {"role": "user",
-                "content": [{"type": "text", "text": _wrapper().format(question=question)}]}
-    wire = _build_wire(backend, _snapshot_history(backend), user_msg)
+        side.history = copy.deepcopy(backend.history)
+        side.system, side.tools = backend.system, copy.deepcopy(getattr(backend, 'tools', None))
+    if after_reply and (not side.history or side.history[-1]['role'] != 'assistant'): return ''
+    side.__dict__.update(options)
+    msgs = side.history + [{'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}]
+    wire = side.make_messages(msgs) if hasattr(side, 'make_messages') else msgs
     text = ''
-    for chunk in backend.raw_ask(wire, stats={}):
+    for chunk in side.raw_ask(wire):
         text += chunk
-        if time.time() > deadline:
-            return text + '\n\n⚠️ /btw 超时，仅返回部分回复。'
+        if deadline and time.time() > deadline: return text + '\n\n⚠️ /btw 超时，仅返回部分回复。'
     return text
 
 
@@ -94,7 +82,7 @@ def _format(question, body, took):
 
 def _run(agent, question, deadline):
     """Catches errors at the boundary so neither caller path needs its own try/except."""
-    try: return _ask(agent, question, deadline)
+    try: return side_ask(agent.llmclient.backend, _wrapper().format(question=question), deadline=deadline)
     except Exception as e: return f'❌ /btw 失败: {type(e).__name__}: {e}'
 
 

@@ -246,6 +246,8 @@ class Session:
     partial: Optional[dict] = None
     status: str = "idle"  # idle|running|error|cancelled
     agent: Any = None
+    suggest_agent: Any = None
+    suggest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_restore: bool = False  # Only records read back from storage await restoration.
     thread: Optional[threading.Thread] = None
     cancel_requested: bool = False
@@ -2352,6 +2354,20 @@ async def restore_handler(request):
     return json_ok(await asyncio.to_thread(manager.restore_context, sid))
 
 
+async def session_suggest_handler(request):
+    from suggest import init_full, suggest
+    sess = manager.get_session(request.match_info["sid"])
+    mode = request.query.get("mode")
+    async with sess.suggest_lock:
+        if (mode not in ("fast", "full") or not sess.agent or sess.status != "idle"
+                or str(sess.msg_seq) != request.query.get("turn")):
+            return json_ok({"text": ""})
+        if mode == "full" and not sess.suggest_agent:
+            sess.suggest_agent = await asyncio.to_thread(init_full)
+        predictor = sess.suggest_agent if mode == "full" else None
+        return json_ok({"text": await _run_worker_to_completion(suggest, sess.agent, predictor)})
+
+
 async def session_model_handler(request):
     sid = request.match_info["sid"]
     data = await read_json(request)
@@ -2994,6 +3010,7 @@ def create_app():
     app.router.add_get("/session/{sid}/plan", plan_handler)
     app.router.add_post("/session/{sid}/cancel", cancel_handler)
     app.router.add_post("/session/{sid}/restore", restore_handler)
+    app.router.add_post("/session/{sid}/suggest", session_suggest_handler)
     app.router.add_post("/session/{sid}/model", session_model_handler)
     app.router.add_post("/path/open", path_open_handler)
     app.router.add_post("/upload", upload_handler)

@@ -4,6 +4,42 @@ export function chatLayout({ h, empty, body, composer }) {
   return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined }, body, composer);
 }
 
+// Main chat only. Arrange the live controls here; keep the editor's ref and handlers.
+export function composerLayout(props) {
+  const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
+  const { input, selector } = useSuggest(props);
+  const row = (name, ...children) => h('div', { 'data-slot': `composer-${name}` }, ...children);
+  return row('surface', status, files, popovers, row('input-row', input),
+    row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, submit)));
+}
+
+function useSuggest({ h, cloneElement, useState, useEffect, bridgeFetch, sid, turn, model,
+                      draft, editorRef, isGenerating, disabled, input }) {
+  const mode = draft.getState().suggestMode ?? 'off';
+  const [hint, setHint] = useState('');
+  useEffect(() => {
+    if (!sid || !turn || mode === 'off' || isGenerating || disabled || draft.getState().text) return setHint('');
+    let active = true;
+    setHint(null);
+    bridgeFetch(`/session/${sid}/suggest?mode=${mode}&turn=${turn}`, { method: 'POST' })
+      .catch(() => ({ text: '' })).then(({ text }) => { if (active) setHint(text); });
+    const unsubscribe = draft.subscribe(s => { if (s.text) { active = false; setHint(''); } });
+    return () => { active = false; unsubscribe(); };
+  }, [sid, turn, model, mode, draft, isGenerating, disabled]);
+
+  const selector = h('select', { className: 'ga-suggest', 'aria-label': 'Suggest', title: 'Suggest', value: mode,
+    onChange: e => draft.setState({ suggestMode: e.target.value }) },
+    h('option', { value: 'off' }, 'Suggest: Off'), h('option', { value: 'fast' }, 'Fast'), h('option', { value: 'full' }, 'Full'));
+  function onKeyDown(e) {
+    if (!hint || e.shiftKey || editorRef.current.getText() || !['Tab', 'Escape'].includes(e.key)) return input.props.onKeyDown(e);
+    e.preventDefault();
+    if (e.key === 'Tab') editorRef.current.setText(hint);
+    setHint('');
+  }
+  const placeholder = hint === null ? 'Predicting...' : hint ? `⇥ Tab   ${hint}` : input.props.placeholder;
+  return { selector, input: cloneElement(input, { placeholder, onKeyDown }) };
+}
+
 export function assistantMessage({ h, isStreaming, parts, actions }) {
   return h('div', {
     'data-slot': 'aui_assistant-message-root', 'data-role': 'assistant',

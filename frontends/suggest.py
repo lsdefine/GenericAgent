@@ -2,7 +2,7 @@ import json, re, llmcore
 if __package__: from .btw_cmd import side_ask
 else: from btw_cmd import side_ask
 
-_INIT = '先从记忆中快速抽样分析用户的指令风格和偏好（可参考 L4 的 all_histories.txt 中非自动任务的 [USER] 指令）。\n'
+_INIT = '先从记忆中**快速**抽样分析用户的指令风格和偏好（可参考 L4 的 all_histories.txt 中非自动任务的 [USER] 指令）。尽量简略、尽快以准备下个任务\n'
 
 _FAST = """不调用任何工具。根据上下文推断用户的根本意图，结合你最近一条输出，分析是否达到用户要求。转换角色，站在用户的立场，用户接下来会对你说什么？
 {instruction}仿照用户原有的表达方式，预测用户下一条指令。最后一行仅输出 JSON：{{"next_prompt":"指令"}}，不附分析。"""

@@ -44,7 +44,7 @@ class ToolClient:
                 if extra not in f.get('description', ''): f['description'] = f.get('description', '') + extra
                 break
         full_prompt = self._build_protocol_prompt(messages, tools)
-        print("Full prompt length:", len(full_prompt), 'chars')
+        llmcore.safeprint("Full prompt length:", len(full_prompt), 'chars')
         gen = self.backend.ask(full_prompt)
         llmcore._write_llm_log('Prompt', full_prompt, self.log_path)
         raw_text = ''
@@ -132,7 +132,7 @@ Follow these steps to think and act:
                 except: pass
             if not tool_calls:
                 for e in errors:
-                    print(f"[Warn] {e}"); tool_calls.append(llmcore.MockToolCall('bad_json', {'msg': e}))
+                    llmcore.safeprint(f"[Warn] {e}"); tool_calls.append(llmcore.MockToolCall('bad_json', {'msg': e}))
         return llmcore.MockResponse(thinking, remaining_text.strip(), tool_calls, text)
 
 # 尾挂名: 回挂llmcore(谁后初始化完谁挂)

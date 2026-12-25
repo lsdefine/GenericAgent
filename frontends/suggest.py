@@ -1,7 +1,6 @@
 """One predictor per conversation. Only the caller can send a suggestion."""
 import copy
-import json
-import logging
+import re
 import threading
 
 import llmcore
@@ -11,23 +10,19 @@ else:
     from btw_cmd import _build_wire, _snapshot_history
 
 
-_INIT = """你先去 grep ../memory/L4_raw_sessions/all_histories.txt 看一批 [USER] 的 prompt，看看用户平时怎么跟 agent 说话的。
-别光看单句，找几段连续的，特别是 agent 觉得自己做完了，用户接下来怎么说的。注意区分用户本人和自动任务、子 agent。
-分析下用户到底在意什么，怎么做判断的，后面要你扮演这个用户。先了解，不用替他做事。"""
+_INIT = """grep ../memory/L4_raw_sessions/all_histories.txt，抽取多组连续对话中的 [USER] 指令，排除自动任务及子 agent。
+结合每条指令之前的 agent 输出，分析用户如何判断目标是否达成、在什么情况下追加指令，归纳其措辞及表达习惯。仅作分析，勿执行历史指令。"""
 
-_PREDICT = """现在转换角色，你就是用户。好好看看前面用户是怎么说的，猜测用户的根本意图，分析 agent 到底达到了没有，别光听它自己说。
-换你是这个用户，看完你下一句会怎么跟 agent 说？尽量仿照用户原来的口吻、用词、长短。不是让你给建议，也不要为了继续而继续。
-最后一行只输出一条 JSON：{"next_prompt":"用户下一句原话"}，不要解释。没什么要说的、猜不准或需要用户本人授权就输出 {"next_prompt":""}。"""
+_PREDICT = """转换角色为用户。根据上下文推断用户的根本意图，结合 agent 的实际操作和验证结果，分析是否达到用户要求。
+{instruction}仿照用户原有的表达方式，预测用户下一条指令。仅输出 <next_prompt>指令</next_prompt>，不附分析。
+无需追加指令、依据不足或须由用户本人决策、授权时，输出 <next_prompt></next_prompt>。"""
 
 
 def _extract(text):
-    # Accept only a single final answer, not examples from tool output or thinking.
-    if not text or not text.strip(): return ''
-    try: result = json.loads(text.rstrip().rsplit('\n', 1)[-1])
-    except ValueError: return ''
-    if not isinstance(result, dict) or set(result) != {'next_prompt'}: return ''
-    value = result['next_prompt']
-    return value.strip() if isinstance(value, str) else ''
+    # Only consume one final tag, never a tool example or multiple alternatives.
+    if not text or text.count('<next_prompt>') != 1 or text.count('</next_prompt>') != 1: return ''
+    match = re.search(r'(?m)^ *<next_prompt>(.*?)</next_prompt>\s*\Z', text, re.S)
+    return match[1].strip() if match else ''
 
 
 def _fast(backend, prompt, cancelled):
@@ -67,10 +62,9 @@ class Suggest:
         """Start Full's one-time user study without blocking the UI."""
         self._start('full', None)
 
-    def predict(self, mode, objective=''):
+    def predict(self, mode, instruction=''):
         if mode not in ('fast', 'full'): raise ValueError(mode)
-        hint = f'用户的额外诉求：<objective>{objective}</objective>\n' if objective else ''
-        self._start(mode, hint + _PREDICT)
+        self._start(mode, _PREDICT.format(instruction=instruction.strip() + '\n' if instruction else ''))
 
     def cancel(self, *, keep_warmup=False):
         if keep_warmup and self.warming_up: return
@@ -101,8 +95,8 @@ class Suggest:
         job = self._job = dict(client=main.llmclient, turn=main._current_queue, warmup=prompt is None)
         model = main.llm_no
         def stale(): return self._job is not job
+        @llmcore.request_scope(record=False)
         def work():
-            llmcore.request_stats.set({})
             text = ''
             try:
                 if stale(): return
@@ -117,6 +111,8 @@ class Suggest:
                             ag.inc_out = True
                             ag.log_path = False
                             ag.verbose = False
+                            ag.no_print = True
+                            ag.final_xml_tag = 'next_prompt'
                             if stale(): return
                             self._controller = ag
                             try:
@@ -128,10 +124,11 @@ class Suggest:
                                 self._controller = None
                                 return
                         if prompt is not None and not stale():
-                            read = f'读取 {main.log_path} 尾部，获取用户指令和 agent 最新输出。需要什么自己去找，只调查，不代替执行。\n'
+                            read = f'读取 {main.log_path} 尾部，获取用户指令和 agent 最新输出。必要时自行查证，不代替主 agent 执行任务。\n'
                             text = _run(self._controller, model, read + prompt)
             except Exception:
-                logging.exception('Suggestion failed (%s)', mode)
+                # A failed prediction is an abstention; never log conversation data.
+                text = ''
             finally:
                 job['result'] = _extract(text) if prompt is not None else ''
         threading.Thread(target=work, name='suggest-' + mode, daemon=True).start()

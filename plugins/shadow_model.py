@@ -13,7 +13,8 @@ def shadow(ctx):
     if not MODEL:
         return
     from agent_loop import exhaust
-    from llmcore import resolve_client, _write_llm_log
+    from llmcore import resolve_client, _write_llm_log, recording
+    if not recording(): return
 
     client = resolve_client(MODEL)
     client.backend.history = deepcopy(ctx['client'].backend.history)

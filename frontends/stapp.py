@@ -139,8 +139,14 @@ def _clear_prediction(*, keep_warmup=False):
 
 
 def _predict():
-    if state.suggest_mode != 'off':
-        suggest.predict(state.suggest_mode, state.get('loop_prompt_input', ''))
+    if state.suggest_mode == 'off': return
+    instruction = ''
+    if state.loop_enabled:
+        objective = state.get('loop_prompt_input', '').strip() or '以当前对话中用户提出的目标为准'
+        instruction = f"""用户目标：<objective>{objective}</objective>
+本轮指令将自动发送。目标未达成且仍有可行步骤时，尽量不要停止。针对尚未完成或验证的部分，给出一条具体的后续指令，要求 agent 继续推进。
+不得扩展任务范围、重复无效操作或代替用户授权。目标已达成、无可行步骤或需要用户决策时停止。"""
+    suggest.predict(state.suggest_mode, instruction)
 
 
 st.title("🖥️ Cowork")
@@ -209,21 +215,22 @@ def render_sidebar():
         if mode == 'full': suggest.warmup()
         st.rerun(scope='app')
     if mode != 'off':
-        objective = st.text_area('额外目标（可选）' if LANG == 'zh' else 'Objective (optional)',
-                                 key='loop_prompt_input', height=68)
-        if state.loop_enabled:
-            if st.button('⏹️ Stop Loop'):
-                _clear_prediction()
-                state.loop_enabled = False
-                state._stopped = True
-                agent.abort()
+        with st.expander('Loop · 自动发送' if LANG == 'zh' else 'Loop · Auto-send', expanded=state.loop_enabled):
+            objective = st.text_area('用户目标（留空沿用当前任务）' if LANG == 'zh' else 'Goal (defaults to current task)',
+                                     key='loop_prompt_input', height=68, disabled=state.loop_enabled).strip()
+            if state.loop_enabled:
+                if st.button('⏹️ Stop Loop'):
+                    _clear_prediction()
+                    state.loop_enabled = False
+                    st.rerun(scope='app')
+            elif st.button('启动 Loop' if LANG == 'zh' else 'Start Loop',
+                           disabled=idle and not (agent.all_outputs or objective)):
+                _clear_prediction(keep_warmup=True)
+                state.loop_enabled = True
+                if idle:
+                    if agent.all_outputs: _predict()
+                    else: state._loop_next = objective
                 st.rerun(scope='app')
-        elif st.button('🔁 Loop · 自动发送' if LANG == 'zh' else '🔁 Loop · Auto-send'):
-            _clear_prediction(keep_warmup=True)
-            state.loop_enabled = True
-            if idle and objective.strip(): state._loop_next = objective.strip()
-            elif idle and agent.all_outputs: _predict()
-            st.rerun(scope='app')
     st.divider()
     if st.session_state.autonomous_enabled:
         if st.button(T('auto_pause')):

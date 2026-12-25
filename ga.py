@@ -476,7 +476,7 @@ class GenericAgentHandler(BaseHandler):
         maxlen = self._get_tool_maxlen(15000, args)
         result = smart_format(result, max_str_len=maxlen, omit_str='\n\n[omitted long content]\n\n')
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
-        log_memory_access(path)
+        if getattr(self.parent, 'log_path', None) is not False: log_memory_access(path)
         if L1_FILE in path.lower(): next_prompt += "\n" + L1_WARN
         elif 'memory' in path or 'sop' in path:
             next_prompt += "\n[SYSTEM TIPS] 正在读取记忆或SOP文件，若决定按sop执行请提取sop中的关键点（特别是靠后的）update working memory."
@@ -514,7 +514,9 @@ class GenericAgentHandler(BaseHandler):
         if '[!!! 流异常中断' in content[-100:] or '!!!Error:' in content[50:][-100:] or (content.endswith('</summary>') and len(content) < 100):
             return self._retry_or_exit("[ERROR] Incomplete response. Regenerate and tooluse.")
         tail = content.rstrip()[-50:]
-        if 'DSML' in tail or (tail.endswith('>') and not tail.rstrip().endswith('</summary>')):
+        final_tag = getattr(self.parent, 'final_xml_tag', None)
+        expected_xml = final_tag and tail.endswith(f'</{final_tag}>')
+        if 'DSML' in tail or (tail.endswith('>') and not expected_xml and not tail.endswith('</summary>')):
             return self._retry_or_exit("[ERROR] No tool was called and the response ended with DSML or an XML-like tag. If action is needed, use proper tool calls; otherwise, finish with a plain-language explanation rather than a tag.")
         if 'max_tokens !!!]' in content[-100:]:
             return self._retry_or_exit("[ERROR] max_tokens limit reached. Use multi small steps to do it.")

@@ -1,6 +1,7 @@
 import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy, platform
 from datetime import datetime
 from contextvars import ContextVar
+from contextlib import contextmanager
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _INFLIGHT = {}  # thread ident -> live socket; lets abort() close it even before response headers arrive
 _orig_conn_request = urllib3.connection.HTTPConnection.request
@@ -154,15 +155,31 @@ def _sanitize_leading_user_msg(msg):
     msg['content'] = blocks
     return msg
 
+STATS = {}
+_request_stats = ContextVar('request_stats', default=None)
+
+def recording():
+    return _request_stats.get() is None
+
+@contextmanager
+def request_scope(*, record=True):
+    """Wrap request execution (including stream consumption). Nested scopes inherit silence."""
+    if record:
+        yield
+        return
+    token = _request_stats.set({})  # discard private timing scratch on exit
+    try:
+        yield
+    finally:
+        _request_stats.reset(token)
+
 _oldprint = print
 def safeprint(*argv):
+    if not recording(): return
     try: _oldprint(*argv)
     except OSError: pass
 print = safeprint
 
-STATS = {}
-# Side requests may opt into private counters without replacing the UI's live dict.
-request_stats = ContextVar("request_stats")
 
 def trim_messages_history(history, sess):
     cap = sess.context_win * 3
@@ -174,7 +191,10 @@ def trim_messages_history(history, sess):
     def cost(ms): return sum(_message_cost(m) for m in ms)
     sess._cd = vars(sess).get('_cd', 0) + 1
     if sess._cd % getattr(sess, 'cut_msg_interval', 7) == 0: compress_history_tags(history)
-    request_stats.get(STATS).update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
+    c = cost(history)
+    if recording():
+        STATS.update(ctx=c, msgs=len(history))
+        print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
     sess._cd = 0
     compress_history_tags(history, keep_recent=4)
@@ -193,7 +213,9 @@ def trim_messages_history(history, sess):
         gap = [{"role": "assistant", "content": _d()}] if m.get('role') == 'user' else [{"role": "user", "content": _d()}, {"role": "assistant", "content": _d()}]
         history[:] = pre + gap + post
     else: history[:] = pre + post
-    request_stats.get(STATS).update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
+    if recording():
+        STATS.update(ctx=(c := cost(history)), msgs=len(history))
+        print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
 
 def auto_make_url(base, path):
     b, p = base.rstrip('/'), path.strip('/')
@@ -270,7 +292,7 @@ def _parse_claude_sse(resp_lines):
             stop_reason = delta.get("stop_reason", stop_reason)
             out_usage = evt.get("usage", {})
             out_tokens = out_usage.get("output_tokens", 0)
-            if out_tokens: request_stats.get(STATS)['out'] = out_tokens; print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
+            if out_tokens and recording(): STATS['out'] = out_tokens; print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
         elif evt_type == "message_stop": got_message_stop = True
         elif evt_type == "error":
             err = evt.get("error", {})
@@ -440,7 +462,7 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False):
         return blocks
 
 def _record_usage(usage, api_mode):
-    if not usage: return
+    if not usage or not recording(): return
     # 上游常显式给 null；dict.get(k, 0) 遇 null 仍返回 None，后续加法会 TypeError
     def _i(v, default=0):
         try:
@@ -462,7 +484,7 @@ def _record_usage(usage, api_mode):
         inp, cached, out = raw_inp + ci + cr, cr, 0
         print(f"[Cache] input={raw_inp} creation={ci} read={cr}")
     else: return
-    request_stats.get(STATS).update(inp=inp, cached=cached, out=out)
+    STATS.update(inp=inp, cached=cached, out=out)
     
 def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
     blocks = []
@@ -522,7 +544,7 @@ def _stamp_cache_markers(messages, sess):
             messages[idx] = {**messages[idx], 'content': c}
 
 def _stream_with_retry(sess, url, headers, payload, parse_fn):
-    stats = request_stats.get(STATS)
+    stats = STATS if recording() else _request_stats.get()
     stats['session'] = sess.name
     _RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
     cap = float(getattr(sess, 'max_retry_after', 60.0))
@@ -1035,7 +1057,7 @@ def _ensure_text_block(blocks, streamed=False):
     return None if match and streamed else txt
 
 def _write_llm_log(label, content, log_path=None, model=''):
-    if log_path is False: return
+    if log_path is False or not recording(): return
     if not log_path:
         log_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), f'temp/model_responses/model_responses_{os.getpid()}.txt')
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)

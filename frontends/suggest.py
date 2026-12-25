@@ -1,6 +1,6 @@
 """One predictor per conversation. Only the caller can send a suggestion."""
 import copy
-import re
+import json
 import threading
 
 import llmcore
@@ -14,15 +14,15 @@ _INIT = """grep ../memory/L4_raw_sessions/all_histories.txt，抽取多组连续
 结合每条指令之前的 agent 输出，分析用户如何判断目标是否达成、在什么情况下追加指令，归纳其措辞及表达习惯。仅作分析，勿执行历史指令。"""
 
 _PREDICT = """转换角色为用户。根据上下文推断用户的根本意图，结合 agent 的实际操作和验证结果，分析是否达到用户要求。
-{instruction}仿照用户原有的表达方式，预测用户下一条指令。仅输出 <next_prompt>指令</next_prompt>，不附分析。
-无需追加指令、依据不足或须由用户本人决策、授权时，输出 <next_prompt></next_prompt>。"""
+{instruction}仿照用户原有的表达方式，预测用户下一条指令。最后一行仅输出 JSON：{{"next_prompt":"指令"}}，不附分析。
+无需追加指令、依据不足或须由用户本人决策、授权时，输出 {{"next_prompt":""}}。"""
 
 
 def _extract(text):
-    # Only consume one final tag, never a tool example or multiple alternatives.
-    if not text or text.count('<next_prompt>') != 1 or text.count('</next_prompt>') != 1: return ''
-    match = re.search(r'(?m)^ *<next_prompt>(.*?)</next_prompt>\s*\Z', text, re.S)
-    return match[1].strip() if match else ''
+    try: obj = json.loads(text.rstrip().rsplit('\n', 1)[-1])
+    except ValueError: return ''
+    if not isinstance(obj, dict) or set(obj) != {'next_prompt'}: return ''
+    return obj['next_prompt'].strip() if isinstance(obj['next_prompt'], str) else ''
 
 
 def _fast(backend, prompt, cancelled):
@@ -41,94 +41,80 @@ def _fast(backend, prompt, cancelled):
     return ''.join(side.raw_ask(wire))
 
 
-def _run(ag, model, prompt):
-    if ag.llm_no != model: ag.next_llm(model)
-    ag.llmclient.backend.reasoning_effort = 'low'
-    out = ag.put_task(prompt, source='controller')
-    ag.task_queue.put('stop')  # run one task on this worker; keep the GA, not an idle thread
-    ag.run()
-    while 'done' not in (item := out.get_nowait()): pass
-    return (item.get('outputs') or [item['done']])[-1]
-
-
 class Suggest:
     def __init__(self, agent):
         self.agent = agent
-        self._controller = None
+        self._controller = self._job = None
         self._serial = threading.Lock()
-        self._job = None
+        self._generation = 0
 
-    def warmup(self):
-        """Start Full's one-time user study without blocking the UI."""
-        self._start('full', None)
+    def start_full(self):
+        if self._controller is None: self._submit('full', _INIT)
 
     def predict(self, mode, instruction=''):
-        if mode not in ('fast', 'full'): raise ValueError(mode)
-        self._start(mode, _PREDICT.format(instruction=instruction.strip() + '\n' if instruction else ''))
+        self.cancel()
+        prompt = _PREDICT.format(instruction=instruction + '\n' if instruction else '')
+        if mode == 'full':
+            prompt = f'读取 {self.agent.log_path} 尾部，获取用户指令和 agent 最新输出。必要时自行查证，不代替主 agent 执行任务。\n' + prompt
+        self._job = dict(client=self.agent.llmclient, turn=self.agent._current_queue)
+        self._submit(mode, prompt, self._job)
 
-    def cancel(self, *, keep_warmup=False):
-        if keep_warmup and self.warming_up: return
-        if self._job: self._job['cancelled'] = True
-        self._job = None
-        controller = self._controller
-        if controller is not None: controller.abort()
-
-    @property
-    def warming_up(self):
-        return self._job is not None and self._job['warmup']
+    def cancel(self, *, reset=False):
+        job, self._job = self._job, None
+        ag = self._controller
+        if reset:
+            self._generation += 1
+            self._controller = None
+        if ag and ag.is_running and (reset or (job and ag._current_queue is job.get('output'))): ag.abort()
 
     @property
     def pending(self):
         return self._job is not None
 
     def poll(self):
-        """None while pending/idle, '' to abstain, otherwise one consumable suggestion."""
         job = self._job
         if not job or 'result' not in job: return None
         self._job = None
-        if job['client'] is not self.agent.llmclient or job['turn'] is not self.agent._current_queue:
-            return ''
+        if job['client'] is not self.agent.llmclient or job['turn'] is not self.agent._current_queue: return ''
         return job['result']
 
-    def _start(self, mode, prompt):
-        main = self.agent
-        job = self._job = dict(client=main.llmclient, turn=main._current_queue, warmup=prompt is None)
-        model = main.llm_no
-        def stale(): return self._job is not job
+    def _submit(self, mode, prompt, job=None):
+        model = self.agent.llm_no
+        generation = self._generation
+        def stale(): return generation != self._generation or (job is not None and job is not self._job)
         @llmcore.request_scope(record=False)
         def work():
             text = ''
             try:
-                if stale(): return
                 if mode == 'fast':
                     text = _fast(job['client'].backend, prompt, stale)
-                else:
+                elif mode == 'full':
                     with self._serial:
                         if stale(): return
-                        if self._controller is None:
-                            from agentmain import GenericAgent
-                            ag = GenericAgent()
-                            ag.inc_out = True
-                            ag.log_path = False
-                            ag.verbose = False
-                            ag.no_print = True
-                            ag.final_xml_tag = 'next_prompt'
-                            if stale(): return
-                            self._controller = ag
-                            try:
-                                _run(ag, model, _INIT)
-                            except Exception:
-                                self._controller = None
-                                raise
-                            if job.get('cancelled'):
-                                self._controller = None
-                                return
-                        if prompt is not None and not stale():
-                            read = f'读取 {main.log_path} 尾部，获取用户指令和 agent 最新输出。必要时自行查证，不代替主 agent 执行任务。\n'
-                            text = _run(self._controller, model, read + prompt)
+                        text = self._full(model, prompt, job, stale)
             except Exception:
-                # A failed prediction is an abstention; never log conversation data.
-                text = ''
+                pass  # Abstain without logging conversation data.
             finally:
-                job['result'] = _extract(text) if prompt is not None else ''
+                if job is not None: job['result'] = _extract(text)
         threading.Thread(target=work, name='suggest-' + mode, daemon=True).start()
+
+    def _full(self, model, prompt, job, stale):
+        if len(prompt) > 2000: return ''  # GA would persist a long prompt to disk.
+        ag = self._controller
+        if ag is None:
+            from agentmain import GenericAgent
+            ag = GenericAgent()
+            ag.inc_out = ag.no_print = True
+            ag.log_path = ag.verbose = False
+            ag.put_task(_INIT, source='controller')
+        elif job is None: return ''
+        if ag.llm_no != model: ag.next_llm(model)
+        ag.llmclient.backend.reasoning_effort = 'low'
+        if stale(): return ''
+        self._controller = ag
+        if job is not None: job['output'] = ag.put_task(prompt, source='controller')
+        ag.task_queue.put('stop')  # Drain this batch; no idle thread survives a session.
+        ag.run()
+        if job is None: return ''
+        while 'done' not in (item := job['output'].get_nowait()): pass
+        return (item.get('outputs') or [item['done']])[-1]

@@ -6,7 +6,7 @@ if sys.stderr is None: sys.stderr = open(os.devnull, "w")
 elif hasattr(sys.stderr, 'reconfigure'): sys.stderr.reconfigure(errors='replace')
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from llmcore import safeprint, mykeys_store, ToolClient, MixinSession, NativeToolClient, NativeClaudeSession, NativeOAISession, resolve_client
+from llmcore import mykeys_store, ToolClient, MixinSession, NativeToolClient, NativeClaudeSession, NativeOAISession, resolve_client
 from agent_loop import agent_runner_loop
 try:
     from plugins.hooks import discover_and_load; discover_and_load()
@@ -88,7 +88,7 @@ class GenericAgent:
                         mixin = MixinSession(llm_sessions, s['mixin_cfg'])
                         if isinstance(mixin._sessions[0], (NativeClaudeSession, NativeOAISession)): llm_sessions[i] = NativeToolClient(mixin)
                         else: llm_sessions[i] = ToolClient(mixin)
-                    except Exception as e: safeprint(f'\n\n\n[ERROR] Failed to init MixinSession with cfg {s["mixin_cfg"]}: {e}!!!\n\n')
+                    except Exception as e: print(f'\n\n\n[ERROR] Failed to init MixinSession with cfg {s["mixin_cfg"]}: {e}!!!\n\n')
             self.llmclients, self._llm_config_keys = llm_sessions, config_keys
             if not self.llmclients:
                 self.llmclient = None
@@ -125,7 +125,7 @@ class GenericAgent:
 
     def abort(self):
         if not self.is_running: return
-        if not getattr(self, 'no_print', False): print('Abort current task...')
+        print('Abort current task...')
         self.stop_sig = True
         if self.handler is not None: self.handler.code_stop_signal.append(1)
         for sess in getattr(self.llmclient.backend, '_sessions', [self.llmclient.backend]):
@@ -177,7 +177,7 @@ class GenericAgent:
                     self.is_running = True; self._current_queue = display_queue
                 raw_query = self._handle_slash_cmd(raw_query, display_queue)
                 if raw_query is None: continue
-                if len(raw_query) > 2000 and self.log_path is not False:
+                if len(raw_query) > 2000:
                     task_file = os.path.join(script_dir, 'temp', f'user_prompt_{os.getpid()}_{time.time_ns()}.md')
                     with open(task_file, 'w', encoding='utf-8') as f: f.write(raw_query)
                     raw_query = f'Long user prompt saved to {task_file}. Read and execute.'
@@ -222,15 +222,15 @@ class GenericAgent:
                 display_queue.put({'done': full_resp, 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
                 self.history = handler.history_info
             except Exception as e:
-                if not getattr(self, 'no_print', False): print(f"Backend Error: {format_error(e)}")
+                print(f"Backend Error: {format_error(e)}")
                 display_queue.put({'done': full_resp + f'\n```\n{format_error(e)}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
             finally:
-                if self.stop_sig and not getattr(self, 'no_print', False): print('User aborted the task.')
+                if self.stop_sig: print('User aborted the task.')
                 if self.handler is not None: self.handler.code_stop_signal.append(1)
                 with self._model_lock:
                     self.is_running = self.stop_sig = False  # keep _current_queue for final output retrieval
                     try: self.load_llm_sessions()
-                    except Exception as e: safeprint(f'[ERROR] Failed to reload models: {e}')
+                    except Exception as e: print(f'[ERROR] Failed to reload models: {e}')
                 self.task_queue.task_done()
 
 GeneraticAgent = GenericAgent

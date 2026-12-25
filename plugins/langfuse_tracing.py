@@ -21,17 +21,9 @@ if _lf:
     import plugins.hooks as hooks, llmcore
     _tls = threading.local()
 
-    def trace(event):
-        def register(fn):
-            @hooks.register(event)
-            def when_recording(ctx):
-                if llmcore.recording(): return fn(ctx)
-            return fn
-        return register
-
     # ── Agent trace ──────────────────────────────────────────────
 
-    @trace('agent_before')
+    @hooks.register('agent_before')
     def _on_agent_before(ctx):
         try:
             _tls.trace_obs = _lf.start_observation(
@@ -40,7 +32,7 @@ if _lf:
         except Exception:
             _tls.trace_obs = None
 
-    @trace('agent_after')
+    @hooks.register('agent_after')
     def _on_agent_after(ctx):
         try:
             obs = getattr(_tls, 'trace_obs', None)
@@ -54,7 +46,7 @@ if _lf:
 
     # ── LLM generation span (replaces _write_llm_log patch) ─────
 
-    @trace('llm_before')
+    @hooks.register('llm_before')
     def _on_llm_before(ctx):
         try:
             _tls.gen = _lf.start_observation(
@@ -64,7 +56,7 @@ if _lf:
         except Exception:
             _tls.gen = None
 
-    @trace('llm_after')
+    @hooks.register('llm_after')
     def _on_llm_after(ctx):
         try:
             gen = getattr(_tls, 'gen', None)
@@ -78,7 +70,7 @@ if _lf:
 
     # ── Tool spans (replaces tool_before/after_callback patches) ─
 
-    @trace('tool_before')
+    @hooks.register('tool_before')
     def _on_tool_before(ctx):
         try:
             name = ctx.get('tool_name', '?')
@@ -88,7 +80,7 @@ if _lf:
         except Exception:
             pass
 
-    @trace('tool_after')
+    @hooks.register('tool_after')
     def _on_tool_after(ctx):
         try:
             stack = getattr(_tls, 'tstack', [])
@@ -138,7 +130,6 @@ if _lf:
 
     def _wrap_parser(orig):
         def wrapped(resp_lines, *a, **kw):
-            if not llmcore.recording(): return (yield from orig(resp_lines, *a, **kw))
             buf = []
             def tee():
                 for ln in resp_lines:

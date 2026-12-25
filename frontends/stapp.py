@@ -132,10 +132,9 @@ if '_suggest' not in state:
 suggest = state._suggest
 
 
-def _clear_prediction(*, keep_warmup=False):
-    suggest.cancel(keep_warmup=keep_warmup)
-    state.pop('_ghost', None)
-    state.pop('_loop_next', None)
+def _clear_prediction(*, reset=False):
+    suggest.cancel(reset=reset)
+    state.pop('_suggestion', None)
 
 
 def _predict():
@@ -167,11 +166,11 @@ def render_sidebar():
     st.caption(f"LLM Core: {llm_labels.get(current_idx, str(current_idx))}")
     selected_idx = st.selectbox("LLM", llm_idxs, format_func=llm_labels.get, label_visibility="collapsed", key="sidebar_llm_select")
     if selected_idx != current_idx:
-        _clear_prediction()
+        _clear_prediction(reset=True)
         state.loop_enabled = False
         agent.next_llm(selected_idx); st.rerun()
     if st.button(T('force_stop')):
-        _clear_prediction()
+        _clear_prediction(reset=True)
         state.loop_enabled = False
         state._stopped = True
         agent.abort()
@@ -209,10 +208,10 @@ def render_sidebar():
                     help='Fast · 复用主对话上下文。Full · 独立 GA，首次会检索 L4 历史。Tab 采纳，Esc 忽略。').lower()
     idle = not agent.is_running and state.get('display_queue') is None
     if mode != state.suggest_mode:
-        _clear_prediction()
+        _clear_prediction(reset=True)
         state.suggest_mode = mode
         state.loop_enabled = False
-        if mode == 'full': suggest.warmup()
+        if mode == 'full': suggest.start_full()
         st.rerun(scope='app')
     if mode != 'off':
         with st.expander('Loop · 自动发送' if LANG == 'zh' else 'Loop · Auto-send', expanded=state.loop_enabled):
@@ -225,11 +224,11 @@ def render_sidebar():
                     st.rerun(scope='app')
             elif st.button('启动 Loop' if LANG == 'zh' else 'Start Loop',
                            disabled=idle and not (agent.all_outputs or objective)):
-                _clear_prediction(keep_warmup=True)
+                _clear_prediction()
                 state.loop_enabled = True
                 if idle:
                     if agent.all_outputs: _predict()
-                    else: state._loop_next = objective
+                    else: state._suggestion = (agent._current_queue, agent.llmclient, objective)
                 st.rerun(scope='app')
     st.divider()
     if st.session_state.autonomous_enabled:
@@ -435,11 +434,13 @@ _js_ghost = r"""
   t.placeholder = '⇥ Tab   ' + text;
 })(window.parent, %s, %s);
 """
-_ghost = state.get('_ghost')
-if _ghost and (_ghost[0] is not agent._current_queue or _ghost[1] is not agent.llmclient or agent.is_running):
-    state.pop('_ghost', None)
-    _ghost = None
-_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps(_ghost[2] if _ghost else '').replace('<', r'\u003c'))
+_suggestion = state.get('_suggestion')
+if _suggestion and (_suggestion[0] is not agent._current_queue or _suggestion[1] is not agent.llmclient or agent.is_running):
+    state.pop('_suggestion', None)
+    _suggestion = None
+    state.loop_enabled = False
+_text = _suggestion[2] if _suggestion else ''
+_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps('' if state.loop_enabled else _text).replace('<', r'\u003c'))
 _embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
 
 _typed = st.chat_input("any task?")
@@ -448,12 +449,9 @@ if (_injected is None and not _typed and not agent.is_running
         and st.session_state.get('display_queue') is None and getattr(agent, '_hub_inbox', None)):
     try: _injected = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
     except IndexError: pass                    # another tab won the pop
-prompt = _typed or _injected
-_loop_next = state.pop('_loop_next', None)
-if not prompt and _loop_next and state.loop_enabled and not agent.is_running:
-    prompt = _loop_next
+prompt = _typed or _injected or (_text if state.loop_enabled else '')
 if prompt:
-    _clear_prediction(keep_warmup=not prompt.lstrip().startswith('/'))
+    _clear_prediction(reset=prompt.lstrip().startswith('/'))
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     cmd = (prompt or "").strip()
     def _reset_and_rerun():
@@ -607,17 +605,12 @@ def _tick():
         st.rerun(scope="app"); return
 
     # 4) Prediction is advisory unless this session explicitly armed Loop.
-    warming = suggest.warming_up
     result = suggest.poll()
     if result is not None:
-        if warming:
-            st.rerun(scope='app'); return
-        if state.loop_enabled:
-            if result and not result.startswith('/') and '停止循环' not in result:
-                state._loop_next = result
-            else: state.loop_enabled = False
-        elif result:
-            state._ghost = (agent._current_queue, agent.llmclient, result)
+        if not result or (state.loop_enabled and (result.startswith('/') or '停止循环' in result)):
+            state.loop_enabled = False
+        else:
+            state._suggestion = (agent._current_queue, agent.llmclient, result)
         st.rerun(scope='app'); return
     if state.loop_enabled or suggest.pending: return
     if st.session_state.get('autonomous_enabled'):

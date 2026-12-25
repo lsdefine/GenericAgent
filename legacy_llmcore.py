@@ -17,9 +17,7 @@ class ClaudeSession(llmcore.BaseSession):
         return (yield from llmcore._stream_with_retry(self, url, headers, payload, parse_fn))
     def make_messages(self, raw_list):
         msgs = llmcore._drop_unsigned_thinking([{"role": m['role'], "content": list(m['content'])} for m in raw_list])
-        user_idxs = [i for i, m in enumerate(msgs) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            msgs[idx]["content"][-1] = dict(msgs[idx]["content"][-1], cache_control={"type": "ephemeral"})
+        llmcore._stamp_cache_markers(msgs, self)
         return msgs
 
 class LLMSession(llmcore.BaseSession):

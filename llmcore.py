@@ -1,5 +1,6 @@
 import os, json, re, time, requests, sys, threading, urllib3, base64, importlib, uuid, pathlib, copy, platform
 from datetime import datetime
+from contextvars import ContextVar
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 _INFLIGHT = {}  # thread ident -> live socket; lets abort() close it even before response headers arrive
 _orig_conn_request = urllib3.connection.HTTPConnection.request
@@ -160,6 +161,8 @@ def safeprint(*argv):
 print = safeprint
 
 STATS = {}
+# Side requests may opt into private counters without replacing the UI's live dict.
+request_stats = ContextVar("request_stats")
 
 def trim_messages_history(history, sess):
     cap = sess.context_win * 3
@@ -171,7 +174,7 @@ def trim_messages_history(history, sess):
     def cost(ms): return sum(_message_cost(m) for m in ms)
     sess._cd = vars(sess).get('_cd', 0) + 1
     if sess._cd % getattr(sess, 'cut_msg_interval', 7) == 0: compress_history_tags(history)
-    STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
+    request_stats.get(STATS).update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Current context: {c} chars, {len(history)} messages.')
     if c <= cap: return
     sess._cd = 0
     compress_history_tags(history, keep_recent=4)
@@ -190,7 +193,7 @@ def trim_messages_history(history, sess):
         gap = [{"role": "assistant", "content": _d()}] if m.get('role') == 'user' else [{"role": "user", "content": _d()}, {"role": "assistant", "content": _d()}]
         history[:] = pre + gap + post
     else: history[:] = pre + post
-    STATS.update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
+    request_stats.get(STATS).update(ctx=(c := cost(history)), msgs=len(history)); print(f'[Debug] Trimmed context, current: {c} chars, {len(history)} messages.')
 
 def auto_make_url(base, path):
     b, p = base.rstrip('/'), path.strip('/')
@@ -267,7 +270,7 @@ def _parse_claude_sse(resp_lines):
             stop_reason = delta.get("stop_reason", stop_reason)
             out_usage = evt.get("usage", {})
             out_tokens = out_usage.get("output_tokens", 0)
-            if out_tokens: STATS['out'] = out_tokens; print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
+            if out_tokens: request_stats.get(STATS)['out'] = out_tokens; print(f"[Output] tokens={out_tokens} stop_reason={stop_reason}")
         elif evt_type == "message_stop": got_message_stop = True
         elif evt_type == "error":
             err = evt.get("error", {})
@@ -459,7 +462,7 @@ def _record_usage(usage, api_mode):
         inp, cached, out = raw_inp + ci + cr, cr, 0
         print(f"[Cache] input={raw_inp} creation={ci} read={cr}")
     else: return
-    STATS.update(inp=inp, cached=cached, out=out)
+    request_stats.get(STATS).update(inp=inp, cached=cached, out=out)
     
 def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
     blocks = []
@@ -506,11 +509,10 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False):
             if gemini and (sig := _gemini_call_signature(tc)): blocks[-1]["_gemini_signature"] = sig
     return blocks
 
-def _stamp_oai_cache_markers(messages, model):
-    """Add cache_control to last 2 user messages for Anthropic models via OAI-compatible relay."""
-    ml = model.lower()
-    if not any(k in ml for k in ('claude', 'anthropic')): return
-    user_idxs = [i for i, m in enumerate(messages) if m.get('role') == 'user']
+def _stamp_cache_markers(messages, sess):
+    """Mark the last two user turns of the reusable prefix, not a private suffix."""
+    end = len(messages) - getattr(sess, 'uncached_tail', 0)
+    user_idxs = [i for i, m in enumerate(messages) if i < end and m.get('role') == 'user']
     for idx in user_idxs[-2:]:
         c = messages[idx].get('content')
         if isinstance(c, str):
@@ -520,7 +522,8 @@ def _stamp_oai_cache_markers(messages, model):
             messages[idx] = {**messages[idx], 'content': c}
 
 def _stream_with_retry(sess, url, headers, payload, parse_fn):
-    STATS['session'] = sess.name
+    stats = request_stats.get(STATS)
+    stats['session'] = sess.name
     _RETRYABLE = {408, 409, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527, 529}
     cap = float(getattr(sess, 'max_retry_after', 60.0))
     def _delay(resp, attempt):
@@ -537,8 +540,8 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
     for attempt in range(sess.max_retries + 1):
         if _stopped(): return []
         streamed = False
-        STATS.update(t_start=time.time(), t_ttft=None)
-        if not sess.stream: STATS['t_ttft'] = STATS['t_start']
+        stats.update(t_start=time.time(), t_ttft=None)
+        if not sess.stream: stats['t_ttft'] = stats['t_start']
         try:
             if attempt == 0:  # urllib3 uses the connect timeout for uploads too.
                 request_body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode('utf-8')
@@ -562,21 +565,21 @@ def _stream_with_retry(sess, url, headers, payload, parse_fn):
                     _il = r.iter_lines
                     def _probe(*a, **k):
                         for line in _il(*a, **k):
-                            if line and STATS.get('t_ttft') is None: STATS['t_ttft'] = time.time()
+                            if line and stats.get('t_ttft') is None: stats['t_ttft'] = time.time()
                             yield line
                     r.iter_lines = _probe
                 gen = parse_fn(r)
                 try:
                     while True:
                         if getattr(sess, 'should_stop', None) and sess.should_stop():
-                            STATS['t_end'] = time.time(); return []
+                            stats['t_end'] = time.time(); return []
                         chunk = next(gen)
-                        if chunk and STATS.get('t_ttft') is None: STATS['t_ttft'] = time.time()
+                        if chunk and stats.get('t_ttft') is None: stats['t_ttft'] = time.time()
                         streamed = True; yield chunk
                 except StopIteration as e:
                     if not e.value and not streamed: raise requests.ConnectionError("empty response")
-                    STATS['t_end'] = time.time()
-                    STATS['tps'] = STATS.get('out', 0) / max(1e-9, STATS['t_end'] - max(STATS['t_ttft'] or 0, STATS['t_start']))
+                    stats['t_end'] = time.time()
+                    stats['tps'] = stats.get('out', 0) / max(1e-9, stats['t_end'] - max(stats['t_ttft'] or 0, stats['t_start']))
                     return e.value or []
         except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
             err = f"!!!Error: {type(e).__name__}: {e}" if str(e) else f"!!!Error: {type(e).__name__}"
@@ -623,7 +626,7 @@ def _openai_stream(sess, messages, gemini=False):
     else:
         url = auto_make_url(sess.api_base, "chat/completions")
         if sess.system: messages = [{"role": "system", "content": sess.system}] + messages
-        _stamp_oai_cache_markers(messages, model)
+        if 'claude' in ml or 'anthropic' in ml: _stamp_cache_markers(messages, sess)
         payload = {"model": model, "messages": messages, "stream": sess.stream}
         if sess.stream: payload["stream_options"] = {"include_usage": True}
         if temperature != 1: payload["temperature"] = temperature
@@ -921,10 +924,7 @@ class NativeClaudeSession(BaseSession):
             payload["tools"] = tools
         else: print("[ERROR] No tools provided for this session.")
         payload['system'] = _cc_system(self.system, self.claude_compat)
-        user_idxs = [i for i, m in enumerate(messages) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            messages[idx] = {**messages[idx], "content": list(messages[idx]["content"])}
-            messages[idx]["content"][-1] = dict(messages[idx]["content"][-1], cache_control={"type": "ephemeral"})
+        _stamp_cache_markers(messages, self)
         url = auto_make_url(self.api_base, "messages") + '?beta=true'
         parse_fn = (lambda r: _parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: _parse_claude_json(r.json()))
         return (yield from _stream_with_retry(self, url, headers, payload, parse_fn))

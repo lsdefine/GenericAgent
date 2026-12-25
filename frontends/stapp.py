@@ -123,31 +123,25 @@ if not agent.llmclients:
     else: st.error(T("need_mykey"))
     st.stop()
 
-def build_prompt(objective):
-    return f"""读取 {agent.log_path} 尾部，获取 agent 的最新输出。
-用户的 loop 诉求：<objective>{objective}</objective>
-判断该 agent 是否偷懒、是否真正完成诉求，用 <next_prompt></next_prompt> 输出要追加给它的指令：
-一般复述 objective，或不超过 10 字的**督促**，如：别停，继续 / 这就叫最优？你优化到位了吗 / 看我要求，你达成了吗 / 你好好看清楚 / 你能不能看看记忆 / 把关键发现和阶段性成果落盘，然后继续
-不允许促进 agent 停止或代替宣告任务完成，只允许催促不要对原任务进行评价，特别**禁止**“任务已完成，结束”这种让agent结束的指令，你的任务是让agent继续loop而非停止。
-只输出 <next_prompt>…</next_prompt>，若需要停止则不要输出此tag。
-"""
+state = st.session_state
+if '_suggest' not in state:
+    from suggest import Suggest
+    state._suggest = Suggest(agent)
+    state.setdefault('suggest_mode', 'off')
+    state.loop_enabled = False
+suggest = state._suggest
 
-@st.cache_resource
-def get_controller():
-    b = {'ev': threading.Event(), 'obj': '', 'out': None, 'ready': False, 'ag': None, 'epoch': 0}
-    def loop():
-        ag = GenericAgent(); ag.verbose = False; ag.log_path = False; b['ag'] = ag
-        threading.Thread(target=ag.run, daemon=True).start()
-        while True:
-            b['ev'].wait(); b['ev'].clear(); ep = b.get('job', b['epoch'])
-            if ep != b['epoch']: continue
-            if ag.llm_no != agent.llm_no: ag.next_llm(agent.llm_no)
-            dq = ag.put_task(build_prompt(b['obj']), source="controller")
-            while 'done' not in (it := dq.get()): pass
-            if ep != b['epoch']: continue   # Stop Loop 已翻页 → 丢弃过期决策
-            ms = re.findall(r'<next_prompt>(.*?)</next_prompt>', it['done'], re.S)
-            b['out'] = ms[-1].strip() if ms else None; b['ready'] = True
-    threading.Thread(target=loop, daemon=True).start(); return b
+
+def _clear_prediction(*, keep_warmup=False):
+    suggest.cancel(keep_warmup=keep_warmup)
+    state.pop('_ghost', None)
+    state.pop('_loop_next', None)
+
+
+def _predict():
+    if state.suggest_mode != 'off':
+        suggest.predict(state.suggest_mode, state.get('loop_prompt_input', ''))
+
 
 st.title("🖥️ Cowork")
 
@@ -167,8 +161,13 @@ def render_sidebar():
     st.caption(f"LLM Core: {llm_labels.get(current_idx, str(current_idx))}")
     selected_idx = st.selectbox("LLM", llm_idxs, format_func=llm_labels.get, label_visibility="collapsed", key="sidebar_llm_select")
     if selected_idx != current_idx:
+        _clear_prediction()
+        state.loop_enabled = False
         agent.next_llm(selected_idx); st.rerun()
     if st.button(T('force_stop')):
+        _clear_prediction()
+        state.loop_enabled = False
+        state._stopped = True
         agent.abort()
         st.toast("Stop signal sent")
         st.rerun(scope="app")
@@ -200,23 +199,31 @@ def render_sidebar():
         field-sizing: content; min-height: 1.6em !important; height: auto !important;
     }
     </style>""", unsafe_allow_html=True)
-    st.text_area("Loop prompt", value=st.session_state.get('loop_prompt_input', "继续" if LANG=='zh' else 'next'), key="loop_prompt_input", height=68)
-    if st.session_state.get('loop_enabled'):
-        if st.button("⏹️ Stop Loop"):
-            st.session_state.loop_enabled = False
-            b = get_controller(); b['epoch'] += 1; b['ready'] = False
-            if b['ag'] is not None: b['ag'].abort()  # controller 若在决策也断掉
-            agent.abort()   # 兼做 Force Stop：立刻断
-            st.toast("⏹️ Loop stopped"); st.rerun(scope="app")
-        st.caption("🔁 Looping")
-    else:
-        if st.button("🔁 Loop!"):
-            st.session_state.loop_enabled = True
-            get_controller(); st.toast("🔁 Looping")
-            # 流式中不做 app rerun（会打断本轮）：留给本轮收尾回调戳 controller 续
-            if st.session_state.get('display_queue') is None:
-                st.session_state['_inject_prompt'] = st.session_state.get('loop_prompt_input', '')
-                st.rerun(scope="app")
+    mode = st.radio('对话预测' if LANG == 'zh' else 'Suggest', ('Off', 'Fast', 'Full'), horizontal=True,
+                    help='Fast · 复用主对话上下文。Full · 独立 GA，首次会检索 L4 历史。Tab 采纳，Esc 忽略。').lower()
+    idle = not agent.is_running and state.get('display_queue') is None
+    if mode != state.suggest_mode:
+        _clear_prediction()
+        state.suggest_mode = mode
+        state.loop_enabled = False
+        if mode == 'full': suggest.warmup()
+        st.rerun(scope='app')
+    if mode != 'off':
+        objective = st.text_area('额外目标（可选）' if LANG == 'zh' else 'Objective (optional)',
+                                 key='loop_prompt_input', height=68)
+        if state.loop_enabled:
+            if st.button('⏹️ Stop Loop'):
+                _clear_prediction()
+                state.loop_enabled = False
+                state._stopped = True
+                agent.abort()
+                st.rerun(scope='app')
+        elif st.button('🔁 Loop · 自动发送' if LANG == 'zh' else '🔁 Loop · Auto-send'):
+            _clear_prediction(keep_warmup=True)
+            state.loop_enabled = True
+            if idle and objective.strip(): state._loop_next = objective.strip()
+            elif idle and agent.all_outputs: _predict()
+            st.rerun(scope='app')
     st.divider()
     if st.session_state.autonomous_enabled:
         if st.button(T('auto_pause')):
@@ -299,6 +306,8 @@ def render_segments(segments, suffix='', key='h'):
 
 def _start_main_task(prompt):
     """Start a task whose queue can be drained across Streamlit reruns."""
+    state._stopped = False
+    state._turn = time.time_ns()
     st.session_state.display_queue = agent.put_task(prompt, source="user")
     st.session_state.task_start_ts = time.time()
     st.session_state.pop('task_end_ts', None)
@@ -386,7 +395,45 @@ _js_ime_fix = ("" if os.name == 'nt' else
     "e.key==='Enter'&&!e.shiftKey&&(e.isComposing||c||e.keyCode===229)&&"
     "(e.stopImmediatePropagation(),e.preventDefault())},!0))})}"
     "f();new MutationObserver(f).observe(d.body,{childList:1,subtree:1})}()")
-_embed_html(f'<script>{_js_ime_fix}</script>', height=0)
+# Never put a prediction in the controlled textarea value until Tab. Keep dismissal
+# on the parent document across Streamlit iframe remounts and late predictions.
+_js_ghost = r"""
+((w, turn, text) => {
+  const d = w.document, selector = 'textarea[data-testid=stChatInputTextArea]';
+  const g = w.gaGhost ||= {}, t = d.querySelector(selector);
+  g.events?.abort();
+  g.events = new w.AbortController();
+  const opts = {capture:true, signal:g.events.signal};
+  g.clear = () => {
+    if (g.target) g.target.placeholder = g.original;
+    g.target = null;
+  };
+  g.dismiss = () => { g.dismissed = g.turn; g.clear(); };
+  for (const event of ['input','compositionstart'])
+    d.addEventListener(event, e => { if (e.target.matches?.(selector)) g.dismiss(); }, opts);
+  d.addEventListener('keydown', e => {
+    const t = e.target;
+    if (t !== g.target || t.value || e.isComposing || e.keyCode === 229 ||
+        e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || !['Tab','Escape'].includes(e.key)) return;
+    e.preventDefault(); e.stopImmediatePropagation(); g.dismiss();
+    if (e.key === 'Tab') {
+      Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype,'value').set.call(t, g.text);
+      t.dispatchEvent(new w.Event('input',{bubbles:true}));
+    }
+  }, opts);
+  g.clear(); g.turn = turn; g.text = text;
+  if (!t || !text || g.dismissed === turn) return;
+  if (t.value) return g.dismiss();
+  g.target = t; g.original = t.placeholder;
+  t.placeholder = '⇥ Tab   ' + text;
+})(window.parent, %s, %s);
+"""
+_ghost = state.get('_ghost')
+if _ghost and (_ghost[0] is not agent._current_queue or _ghost[1] is not agent.llmclient or agent.is_running):
+    state.pop('_ghost', None)
+    _ghost = None
+_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps(_ghost[2] if _ghost else '').replace('<', r'\u003c'))
+_embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
 
 _typed = st.chat_input("any task?")
 _injected = None if _typed else st.session_state.pop('_inject_prompt', None)  # typed run: keep parked
@@ -395,11 +442,17 @@ if (_injected is None and not _typed and not agent.is_running
     try: _injected = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
     except IndexError: pass                    # another tab won the pop
 prompt = _typed or _injected
+_loop_next = state.pop('_loop_next', None)
+if not prompt and _loop_next and state.loop_enabled and not agent.is_running:
+    prompt = _loop_next
 if prompt:
+    _clear_prediction(keep_warmup=not prompt.lstrip().startswith('/'))
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     cmd = (prompt or "").strip()
     def _reset_and_rerun():
         _cancel_main_task()
+        state.loop_enabled = False
+        state.pop('_suggest', None)
         st.session_state.streaming = False
         st.session_state.reply_ts = ""
         st.session_state.current_prompt = ""
@@ -494,20 +547,18 @@ _owns_stream = st.session_state.get('display_queue') is not None
 if not _owns_stream and agent.is_running:
     st.chat_message("assistant").markdown(T("detached_running"))
 
-@st.fragment(run_every=timedelta(seconds=1 if (_owns_stream or agent.is_running or st.session_state.get('loop_enabled')) else 5))
+@st.fragment(run_every=timedelta(seconds=1 if (_owns_stream or agent.is_running or suggest.pending) else 5))
 def _tick():
     """Poll every second while active and every five seconds while idle."""
     # 1) Own stream: drain done, paint all_outputs
     if _owns_stream:
+        owner = state.display_queue
         done = _poll_main_task()
         if done is not None:
             if done:
                 st.session_state.messages.append({"role": "assistant", "content": done})
                 st.session_state.last_reply_time = int(time.time())
-                if st.session_state.get('loop_enabled'):
-                    b = get_controller()
-                    b['obj'] = st.session_state.get('loop_prompt_input', '')
-                    b['ready'] = False; b['job'] = b['epoch']; b['ev'].set()
+                if not state.get('_stopped') and owner is agent._current_queue: _predict()
             st.rerun(scope="app"); return
         # Only paint all_outputs[-1] when worker is on *this* display_queue.
         # After force-stop + immediate next prompt, UI already owns a new queue while
@@ -548,17 +599,20 @@ def _tick():
     if getattr(agent, '_hub_inbox', None) and st.session_state.get('display_queue') is None and not agent.is_running:
         st.rerun(scope="app"); return
 
-    # 4) Loop / autonomous idle inject (was 1min fragment; time-gated so 1s tick is fine)
-    if st.session_state.get('loop_enabled'):
-        b = get_controller()
-        if b['ready']:
-            b['ready'] = False
-            if b['out'] and '停止循环' not in b['out']:
-                st.session_state['_inject_prompt'] = b['out']
-            else:
-                st.session_state.loop_enabled = False
-            st.rerun(scope="app")
-        return
+    # 4) Prediction is advisory unless this session explicitly armed Loop.
+    warming = suggest.warming_up
+    result = suggest.poll()
+    if result is not None:
+        if warming:
+            st.rerun(scope='app'); return
+        if state.loop_enabled:
+            if result and not result.startswith('/') and '停止循环' not in result:
+                state._loop_next = result
+            else: state.loop_enabled = False
+        elif result:
+            state._ghost = (agent._current_queue, agent.llmclient, result)
+        st.rerun(scope='app'); return
+    if state.loop_enabled or suggest.pending: return
     if st.session_state.get('autonomous_enabled'):
         last = st.session_state.get('last_reply_time', int(time.time()))
         if time.time() - last > 1800:

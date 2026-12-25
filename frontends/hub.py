@@ -63,7 +63,7 @@ class HubClient:
         fp = (len(s), s[:24] + s[-24:])    # memoised on length+edges: guards index reuse after /clear
         if e and e[0] == fp: return e[1]
         body = NOISE.sub('', s)            # title = <summary> if present, else first meaningful line
-        m = re.search(r'<summary>\s*(.*?)\s*</summary>', body, re.DOTALL)
+        m = re.search(r'<summary>(.*?)(?:</summary\b|\n🛠️? Tool: )', body, re.I | re.S)
         t = (m.group(1) if m else body.strip()).strip().split('\n')[0]; t = t[:50] + '...' if len(t) > 50 else t or f'step {j + 1}'
         self._tc[(i, j)] = (fp, t); return t
     def _build(self, c):

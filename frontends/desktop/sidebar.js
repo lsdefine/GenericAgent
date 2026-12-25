@@ -226,8 +226,8 @@ function mergeTasks(c, r, since) {
 // Recognize the step protocol as Markdown tokens, never as executable HTML.
 const sameSummary=(text,heading)=>text.trim()===heading;
 const stepSummaryToken=(src)=>{
-  const m=/^<summary>([\s\S]*?)(?:<\/summary>|$)/i.exec(src);
-  return m?{type:'stepSummary',raw:m[0],text:m[1]}:undefined;
+  const m=/^<summary>([\s\S]*?)(<\/summary\b>?|\r?\n(?=🛠️? Tool: )|$)/i.exec(src);
+  return m?{type:'stepSummary',raw:m[0],text:m[1],complete:!!m[2]}:undefined;
 };
 // Only reinterpret recognized standalone tool wrappers, not examples in code spans or fences.
 const toolBodyToken=src=>{
@@ -265,7 +265,7 @@ function remoteMarkdown(h,text,heading='',en=false) {
   const build=ts=>ts.map((t,k)=>{
     const el=(tag,...children)=>h(tag,{key:k},...children), kids=()=>t.tokens?build(t.tokens):t.text;
     switch(t.type){
-      case 'stepSummary':return sameSummary(t.text,heading) && /<\/summary>$/i.test(t.raw.trimEnd())?null:h('strong',{key:k,className:'ga-step-summary'},t.text);
+      case 'stepSummary':return t.complete && sameSummary(t.text,heading)?null:h('strong',{key:k,className:'ga-step-summary'},t.text);
       case 'space':return null;
       case 'paragraph':return el('p',kids()); case 'heading':return el('h'+t.depth,kids());
       case 'text':return t.tokens?el('span',kids()):t.text;
@@ -300,7 +300,7 @@ function stepPresentation(raw, title, index, en) {
   const marker=/^(?:[ \t]*\r?\n)*[ \t]{0,3}(?:\*\*)?LLM Running \(Turn (\d+)\) \.\.\.(?:\*\*)?[ \t]*(?:\r?\n|$)/i;
   const turn=marker.exec(raw||''), displayBody=(raw||'').slice(turn?.[0].length||0);
   const start=displayBody.replace(/^(?:[ \t]*\r?\n)*[ \t]{0,3}/,'');
-  const token=stepSummaryToken(start), complete=token && /<\/summary>$/i.test(token.raw);
+  const token=stepSummaryToken(start), complete=token?.complete;
   const partial=!complete && /^<summary>/i.test(displayBody.trimStart());
   const summary=complete ? token.text.trim() : partial ? displayBody.trimStart().slice(9).replace(/<[^>]*$/,'').trim() : '';
   const indexed=String(title||'').trim();

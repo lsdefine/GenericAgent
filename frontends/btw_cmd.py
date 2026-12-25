@@ -80,7 +80,7 @@ def _ask(agent, question, deadline):
                 "content": [{"type": "text", "text": _wrapper().format(question=question)}]}
     wire = _build_wire(backend, _snapshot_history(backend), user_msg)
     text = ''
-    for chunk in backend.raw_ask(wire):
+    for chunk in backend.raw_ask(wire, stats={}):
         text += chunk
         if time.time() > deadline:
             return text + '\n\n⚠️ /btw 超时，仅返回部分回复。'

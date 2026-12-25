@@ -368,7 +368,7 @@ def install() -> None:
     global _INSTALLED
     if _INSTALLED: return
     import llmcore
-    orig_record, orig_print = llmcore._record_usage, print
+    orig_record, orig_print = llmcore._record_usage, getattr(llmcore, 'print', print)
 
     def record_patched(usage, api_mode):
         # Handles INPUT / CACHE only; OUTPUT comes via `[Output]` print_patched

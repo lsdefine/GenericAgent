@@ -4,7 +4,7 @@ import os, json, re
 import llmcore
 
 class ClaudeSession(llmcore.BaseSession):
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, stats=None):
         messages = llmcore._fix_messages(messages)
         if self.max_tokens is None: self.max_tokens = 8192
         headers = {"x-api-key": self.api_key, "Content-Type": "application/json", "anthropic-version": "2023-06-01", "anthropic-beta": "prompt-caching-2024-07-31"}
@@ -13,15 +13,15 @@ class ClaudeSession(llmcore.BaseSession):
         self._apply_claude_thinking(payload)
         if self.system: payload["system"] = [{"type": "text", "text": self.system, "cache_control": {"type": "persistent"}}]
         url = llmcore.auto_make_url(self.api_base, "messages")
-        parse_fn = (lambda r: llmcore._parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: llmcore._parse_claude_json(r.json()))
-        return (yield from llmcore._stream_with_retry(self, url, headers, payload, parse_fn))
+        parse = llmcore._parse_claude_sse if self.stream else llmcore._parse_claude_json
+        return (yield from llmcore._stream_with_retry(self, url, headers, payload, parse, stats))
     def make_messages(self, raw_list):
         msgs = llmcore._drop_unsigned_thinking([{"role": m['role'], "content": list(m['content'])} for m in raw_list])
         llmcore._stamp_cache_markers(msgs, self)
         return msgs
 
 class LLMSession(llmcore.BaseSession):
-    def raw_ask(self, messages): return (yield from llmcore._openai_stream(self, messages))
+    def raw_ask(self, messages, stats=None): return (yield from llmcore._openai_stream(self, messages, stats=stats))
     def make_messages(self, raw_list): return llmcore._msgs_claude2oai(llmcore._fix_messages(raw_list))
 
 class ToolClient:

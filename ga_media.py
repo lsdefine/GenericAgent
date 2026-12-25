@@ -167,7 +167,7 @@ def expand(ref):
     return unavailable('missing or corrupt snapshot', 'audio' if audio else 'image')
 
 
-def trim_media(history, kp=0, keep_recent=4):
+def trim_media(history, kp=0, keep_recent=4, force_audio=False):
     """Trim >8 images to 4 and >4 MiB to 2 MiB, protecting prefix and current input."""
     total, images, candidates = 0, 0, []
     for i, msg in enumerate(history):
@@ -182,6 +182,10 @@ def trim_media(history, kp=0, keep_recent=4):
             total += size
             images += block['type'] == 'image_ref'
             if kp <= i < len(history) - 1: candidates.append((blocks, j, size, i))
+    if force_audio:
+        old = [(b, j) for b, j, _, i in candidates if i < len(history) - keep_recent and b[j]['type'] == 'audio_ref']
+        for blocks, j in old: blocks[j] = {'type': 'text', 'text': '[Older audio omitted]'}
+        return bool(old)
     target = 2 << 20 if total > 4 << 20 else total
     drop = images - 4 if images > 8 else 0
     for blocks, j, size, i in candidates:

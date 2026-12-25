@@ -14,7 +14,7 @@ import time, json, re, threading, queue
 
 from functools import lru_cache
 from datetime import timedelta
-import agentmain, llmcore
+import agentmain
 from agentmain import GenericAgent
 try:  # optional slash cmds; missing modules must not block main chat
     import chatapp_common  # monkey-patches GenericAgent: /continue /btw /review
@@ -338,11 +338,11 @@ def _poll_main_task(max_items=256):
     return done
 
 def _render_stat_badge(is_running):
-    if 'task_start_ts' not in st.session_state or not hasattr(llmcore, 'STATS'): return
+    if 'task_start_ts' not in st.session_state: return
     now = time.time()
     end_ts = now if is_running else st.session_state.get('task_end_ts', now)
     secs = max(0, int(end_ts - st.session_state.task_start_ts))
-    stats = dict(llmcore.STATS)
+    stats = dict(getattr(agent.llmclient.backend, 'stats', {}))
     short = lambda n: f'{n / 1000:.0f}k' if n >= 1000 else str(n)
     _p = []
     if stats.get('t_start') and stats.get('t_ttft') is not None and stats['t_ttft'] != stats['t_start']:

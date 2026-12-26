@@ -43,6 +43,8 @@ body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--fg);
 #send{background:var(--acc);border-color:var(--acc);color:#fff}
 #send:hover:not(:disabled){background:#2a62d0}
 #composer button:disabled,#box:disabled{opacity:.5;cursor:not-allowed}
+#suggest{margin-bottom:6px}
+#composer #hint{padding:3px 8px;border:none;background:none;color:var(--dim);text-align:left;max-width:100%}
 #tip{min-height:16px;margin-top:5px;font-size:12px;color:var(--dim)}
 #tip.err{color:#c0392b}
 #main>.hd{font-size:18px;margin-bottom:18px;padding-bottom:12px;
@@ -84,6 +86,8 @@ body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--fg);
 <div id="right">
   <div id="main"><div class="empty">← 选择一个会话</div></div>
   <div id="composer">
+    <select id="suggest" aria-label="Suggest" hidden><option value="off">Suggest: Off</option><option value="fast">Fast</option><option value="full">Full</option></select>
+    <button id="hint" hidden></button>
     <div class="row">
       <textarea id="box" rows="1" placeholder="先选择一个会话…　Enter 发送 / Shift+Enter 换行" disabled></textarea>
       <button id="send" disabled onclick="send()">发送</button>
@@ -100,8 +104,8 @@ const esc = s => s.replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c
 const kb = n => n > 1024 ? (n/1024).toFixed(1)+'k' : n;
 let cur = null;
 
-marked.setOptions({breaks:true, gfm:true});
-const md = t => marked.parse(String(t || '')
+window.marked?.setOptions({breaks:true, gfm:true});
+const md = t => (window.marked?.parse || esc)(String(t || '')
   .replace(/<summary>[\s\S]*?<\/summary>/gi, '')
   .replace(/^\s*\*\*LLM Running \(Turn \d+\)[^\n]*/i, '')
   .trim());
@@ -126,7 +130,7 @@ async function loadPeers(){
 function open_(name){
   cur = name;
   sig = null;                                     // new session: full skeleton once
-  enable(true); say('');
+  enable(true); say(''); suggest.hidden = hint.hidden = true;
   document.querySelectorAll('.peer').forEach(e => e.classList.toggle('on', e.dataset.name === name));
   $('#main').innerHTML = '<div class="empty">加载中…</div>';
   return sync(true);
@@ -146,6 +150,14 @@ async function sync(first){
   let r;
   try { r = await api(q); } catch(e){ return; }
   if (name !== cur) return;                       // user switched while in flight
+  suggest.hidden = !r.suggest_mode;
+  suggest.value = r.suggest_mode || 'off';
+  const text = suggest.hidden || r.run || suggest.value === 'off' ? '' : r.suggestion;
+  if (hint._text !== text || sig !== r.sig){
+    hint._text = text; hint.disabled = text === null;
+    hint.textContent = hint.disabled ? 'Predicting...' : `⇥ Tab   ${text}`;
+    hint.hidden = !!box.value || text === '';
+  }
   if (r.same) return;                             // nothing moved since last poll
   sig = r.sig || null;
   if (r.error){ if (first) m.innerHTML = `<div class="empty">${esc(r.error)}</div>`; return; }
@@ -248,7 +260,13 @@ function llmSel(sel, name, llm){
 }
 
 // ---- composer: send a task / abort the running one (both are idempotent-safe) ----
-const box = $('#box'), tip = $('#tip');
+const box = $('#box'), tip = $('#tip'), suggest = $('#suggest'), hint = $('#hint');
+suggest.onchange = async () => {
+  const r = await post('suggest', {mode: suggest.value});
+  if (r.error) say(r.error, true);
+  sync(false);
+};
+hint.onclick = () => { box.value = hint._text; box.dispatchEvent(new Event('input')); box.focus(); };
 
 function say(t, err){ tip.textContent = t || ''; tip.classList.toggle('err', !!err); }
 function enable(on){ for (const e of [box, $('#send'), $('#stop')]) e.disabled = !on;
@@ -282,9 +300,14 @@ async function stop_(){
 }
 
 box.addEventListener('input', () => {              // grow with the text
+  hint.hidden = true;
   box.style.height = 'auto'; box.style.height = Math.min(box.scrollHeight, 160) + 'px';
 });
 box.addEventListener('keydown', e => {
+  if (!hint.hidden && !e.isComposing && !e.shiftKey){
+    if (e.key === 'Tab' && hint._text){ e.preventDefault(); hint.click(); }
+    if (e.key === 'Escape') hint.hidden = true;
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing){ e.preventDefault(); send(); }
 });
 

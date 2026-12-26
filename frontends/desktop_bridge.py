@@ -2358,9 +2358,10 @@ async def session_suggest_handler(request):
     sid, mode = request.match_info["sid"], request.query.get("mode")
     sess = Session(id=sid) if sid == "new" else manager.get_session(sid)
     agent = sess.agent or sess
+    if request.query.get("init") in ("fast", "full"): agent.suggest_mode = request.query["init"]
     if mode in ("off", "fast", "full"): suggest.set_mode(agent, mode)
     while (text := getattr(agent, "suggestion", "")) is None: await asyncio.sleep(.1)
-    return json_ok({"text": text})
+    return json_ok({"text": text, "mode": getattr(agent, "suggest_mode", "off")})
 
 
 async def session_model_handler(request):

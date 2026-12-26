@@ -582,7 +582,7 @@ def _tick():
     if getattr(agent, '_hub_inbox', None) and st.session_state.get('display_queue') is None and not agent.is_running:
         st.rerun(scope="app"); return
 
-    if mode != 'off' and hint != getattr(loop or agent, 'suggestion', ''): st.rerun(scope='app')
+    if mode != getattr(agent, 'suggest_mode', 'off') or (mode != 'off' and hint != getattr(loop or agent, 'suggestion', '')): st.rerun(scope='app')
     if pending or loop: return
     if st.session_state.get('autonomous_enabled'):
         last = st.session_state.get('last_reply_time', int(time.time()))

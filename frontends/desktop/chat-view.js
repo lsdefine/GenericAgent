@@ -13,32 +13,45 @@ export function composerLayout(props) {
     row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, submit)));
 }
 
-function useSuggest({ h, cloneElement, useState, useEffect, bridgeFetch, sid, turn, model,
+function useSuggest({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
                       draft, editorRef, isGenerating, disabled, input }) {
   const { suggestMode: mode = 'off', suggestHint: hint = '', text } = draft.getState();
-  const setHint = suggestHint => draft.setState({ suggestHint });
-  const [prev] = useState({ mode, turn });
+  const dismiss = () => draft.setState({ suggestHint: '', dismissed: turn });
+  async function request(query = '', next = mode) {
+    const url = `/session/${sid ?? 'new'}/suggest${query}`;
+    const r = await bridgeFetch(url, { method: 'POST' }).catch(() => ({ text: '' }));
+    const d = draft.getState();
+    if ((d.suggestMode ?? 'off') !== next) return;
+    draft.setState({ suggestMode: r.mode ?? next, suggestHint: d.text || d.dismissed === turn ? '' : r.text });
+  }
   useEffect(() => {
-    const trigger = mode !== prev.mode || (mode !== 'off' && prev.running && turn && turn !== prev.turn);
-    Object.assign(prev, { mode, turn, running: isGenerating || (prev.running && !turn && !disabled) });
-    if (hint !== '' && (isGenerating || text || mode === 'off' || (!sid && mode !== 'full'))) setHint('');
-    if (!trigger || disabled || (!sid && mode !== 'full')) return;
-    if (mode !== 'off' && !isGenerating && !text) setHint(null);
-    bridgeFetch(`/session/${sid ?? 'new'}/suggest?mode=${mode}`, { method: 'POST' })
-      .catch(() => ({ text: '' })).then(({ text }) => {
-        const state = draft.getState();
-        if (state.suggestMode === mode && state.suggestHint === null) setHint(text);
-      });
-  }, [sid, turn, model, mode, draft, isGenerating, disabled, !!text]);
-
+    if (sid && draft.getState().suggestNew) { // Adopt the new draft without predicting twice.
+      draft.setState({ suggestNew: false });
+      request(`?init=${mode}`);
+    } else if (sid && !disabled && !isGenerating) {
+      if (mode !== 'off' && turn && !hint && !text && draft.getState().dismissed !== turn)
+        draft.setState({ suggestHint: null });
+      request(); // Read only, including replies completed while another session was open.
+    }
+  }, [sid, turn, disabled, isGenerating]);
+  useEffect(() => {
+    if (isGenerating) draft.setState({ suggestHint: '', dismissed: undefined });
+    else if (text) dismiss();
+  }, [!!text, isGenerating]);
+  function change(e) {
+    const next = e.target.value, start = sid || next === 'full';
+    draft.setState({ suggestMode: next, suggestNew: !sid, dismissed: undefined,
+      suggestHint: start && next !== 'off' && !isGenerating && !text ? null : '' });
+    if (start) request(`?mode=${next}`, next);
+  }
   const selector = h('select', { className: 'ga-suggest', 'aria-label': 'Suggest', title: 'Suggest', value: mode,
-    onChange: e => draft.setState({ suggestMode: e.target.value }) },
+    onChange: change },
     h('option', { value: 'off' }, 'Suggest: Off'), h('option', { value: 'fast' }, 'Fast'), h('option', { value: 'full' }, 'Full'));
   function onKeyDown(e) {
     if (!hint || e.shiftKey || editorRef.current.getText() || !['Tab', 'Escape'].includes(e.key)) return input.props.onKeyDown(e);
     e.preventDefault();
     if (e.key === 'Tab') editorRef.current.setText(hint);
-    setHint('');
+    dismiss();
   }
   const placeholder = hint === null ? 'Predicting...' : hint ? `⇥ Tab   ${hint}` : input.props.placeholder;
   return { selector, input: cloneElement(input, { placeholder, onKeyDown }) };

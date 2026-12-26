@@ -79,22 +79,36 @@ def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema,
                 if verbose: yield f"🛠️ Tool: `{tool_name}`  📥 args:\n````text\n{get_pretty_json(args)}\n````\n"
                 else: yield f"🛠️ {tool_name}({_compact_tool_args(tool_name, args)})\n"
             handler.current_turn = turn
-            gen = handler.dispatch(tool_name, args, response, index=ii, tool_num=len(tool_calls))
+            outcome = None
             try:
-                v = next(gen)
-                if verbose: yield '`````\n' + v
-                outcome = (yield from gen) if verbose else exhaust(gen)
-                if verbose: yield '`````\n'
-            except StopIteration as e: outcome = e.value
-            
-            if outcome.should_exit: 
-                exit_reason = {'result': 'EXITED', 'data': outcome.data}; break
-            if not outcome.next_prompt: 
-                exit_reason = {'result': 'CURRENT_TASK_DONE', 'data': outcome.data}; break
-            if outcome.next_prompt.startswith('未知工具'): client.last_tools = ''
-            if outcome.data is not None and tool_name != 'no_tool': 
-                datastr = json.dumps(outcome.data, ensure_ascii=False, default=json_default) if type(outcome.data) in [dict, list] else str(outcome.data) 
+                gen = handler.dispatch(tool_name, args, response, index=ii, tool_num=len(tool_calls))
+                if hasattr(gen, '__next__'):
+                    v = next(gen)
+                    if verbose: yield '`````\n' + v
+                    outcome = (yield from gen) if verbose else exhaust(gen)
+                    if verbose: yield '`````\n'
+                else: outcome = gen  # 自定义 handler 的 dispatch 可能直接返回 StepOutcome
+            except StopIteration as ex: outcome = ex.value
+            except Exception as ex:  # 单个工具炸掉不再掀翻整轮：错误本身就是该调用的结果
+                err = f'{type(ex).__name__}: {ex}'
+                yield f"[Error] {tool_name}: {err}\n"
+                outcome = StepOutcome({'status': 'error', 'error': err}, next_prompt=f"Tool {tool_name} raised {err}")
+            if not isinstance(outcome, StepOutcome): outcome = StepOutcome(None, next_prompt='')
+
+            # 每个 tool_use_id 必须有且仅有一条 tool_result：少一条，下一轮请求里该调用就会被静默填成空串
+            if tool_name != 'no_tool':
+                data = outcome.data
+                if data is None: data = {'status': 'no_data', 'detail': (outcome.next_prompt or '').strip()[:500]}
+                datastr = json.dumps(data, ensure_ascii=False, default=json_default) if type(data) in [dict, list] else str(data)
                 tool_results.append({'tool_use_id': tid, 'content': datastr})
+
+            if outcome.should_exit or not outcome.next_prompt:
+                exit_reason = {'result': 'EXITED' if outcome.should_exit else 'CURRENT_TASK_DONE', 'data': outcome.data}
+                for skipped in tool_calls[ii + 1:]:  # 同批未执行的调用也补结果，别在历史里留悬空 tool_use
+                    if skipped.get('id'):
+                        tool_results.append({'tool_use_id': skipped['id'], 'content': json.dumps({'status': 'skipped', 'reason': f'turn ended by {tool_name}'}, ensure_ascii=False)})
+                break
+            if outcome.next_prompt.startswith('未知工具'): client.last_tools = ''
             next_prompts.add(outcome.next_prompt)
         if len(next_prompts) == 0 or exit_reason:
             if len(handler._done_hooks) == 0 or exit_reason.get('result', '') == 'EXITED': break

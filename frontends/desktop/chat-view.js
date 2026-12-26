@@ -26,8 +26,9 @@ function useSuggest({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
   }
   useEffect(() => {
     if (sid && draft.getState().suggestNew) { // Adopt the new draft without predicting twice.
-      draft.setState({ suggestNew: false });
-      request(`?init=${mode}`);
+      if (draft.getState().suggestNew !== true) return;
+      draft.setState({ suggestNew: 'pending' });
+      request(`?init=${mode}`).finally(() => draft.setState({ suggestNew: false }));
     } else if (sid && !disabled && !isGenerating) {
       if (mode !== 'off' && turn && !hint && !text && draft.getState().dismissed !== turn)
         draft.setState({ suggestHint: null });

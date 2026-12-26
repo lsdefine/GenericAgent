@@ -2,12 +2,13 @@
 import json, os, hashlib, pathlib, getpass
 
 _PATH = pathlib.Path.home() / "ga_keychain.enc"
-try: _user = os.getlogin()
-except OSError: _user = getpass.getuser()
-_MASK = hashlib.sha256(f"{_user}@ga_keychain".encode()).digest()
+def _mask(user: str) -> bytes: return hashlib.sha256(f"{user}@ga_keychain".encode()).digest()
+try: _user = getpass.getuser()
+except (OSError, KeyError): _user = os.getlogin()
+_MASK = _mask(_user)
 
-def _xor(data: bytes) -> bytes:
-    return bytes(b ^ _MASK[i % len(_MASK)] for i, b in enumerate(data))
+def _xor(data: bytes, mask: bytes = _MASK) -> bytes:
+    return bytes(b ^ mask[i % len(mask)] for i, b in enumerate(data))
 
 print('# SecretStr.use() to get raw, do not print raw value! | keys.ls() to list all keys')
 
@@ -28,13 +29,28 @@ class _Keys:
     def __init__(self):
         self._d = {}
         if _PATH.exists():
+            blob = _PATH.read_bytes()
             try:
-                raw = json.loads(_xor(_PATH.read_bytes()))
+                raw = json.loads(_xor(blob))
+                if not isinstance(raw, dict): raise ValueError("corrupt keychain payload")
                 self._d = {k: SecretStr(k, v) for k, v in raw.items()}
             except Exception as e:
-                print(f"[keychain] WARNING: failed to load {_PATH}: {e}")
-                print(f"[keychain] Starting with empty keychain. Old file kept as .bak")
-                _PATH.rename(_PATH.with_suffix('.enc.bak'))
+                migrated = self._try_migrate_login(blob)
+                if migrated is not None:
+                    self._d = {k: SecretStr(k, v) for k, v in migrated.items()}
+                    self._save()
+                else:
+                    print(f"[keychain] WARNING: failed to load {_PATH}: {e}")
+                    print("[keychain] Starting with empty keychain. Old file kept as .bak")
+                    _PATH.rename(_PATH.with_suffix('.enc.bak'))
+    @staticmethod
+    def _try_migrate_login(blob: bytes):
+        try: login = os.getlogin()
+        except OSError: return None
+        if login == _user: return None
+        try: raw = json.loads(_xor(blob, _mask(login)))
+        except (ValueError, UnicodeDecodeError): return None
+        return raw if isinstance(raw, dict) else None
     def _save(self):
         raw = {k: v.use() for k, v in self._d.items()}
         _PATH.write_bytes(_xor(json.dumps(raw).encode()))

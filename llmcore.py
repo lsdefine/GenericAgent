@@ -232,6 +232,10 @@ def _raise_if_retryable_overload(emsg):
     if emsg and re.search(r'concurrency|retry later|overloaded|rate.?limit', emsg, re.I):
         raise requests.ConnectionError(emsg)
 
+def _cut_warning(stop_reason, ended=True):
+    if not ended and not stop_reason: return "\n\n[!!! 流异常中断，未收到完整响应 !!!]"
+    if stop_reason in ("max_tokens", "length"): return "\n\n[!!! Response truncated: max_tokens !!!]"
+
 def _parse_claude_sse(resp_lines, *, stats):
     """Parse Anthropic SSE stream. Yields text chunks, returns list[content_block]."""
     content_blocks = []; current_block = None; tool_json_buf = ""
@@ -293,10 +297,7 @@ def _parse_claude_sse(resp_lines, *, stats):
             emsg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
             _raise_if_retryable_overload(emsg)  # 走 _stream_with_retry，避免落到 ga 应用层
             warn = f"\n\n!!!Error: SSE {emsg}"; break
-    if not warn:
-        if not got_message_stop and not stop_reason: warn = "\n\n[!!! 流异常中断，未收到完整响应 !!!]"
-        elif stop_reason == "max_tokens": warn = "\n\n[!!! Response truncated: max_tokens !!!]"
-        elif stop_reason == "refusal": warn = "\n\n[Error: Claude refusal]"
+    if not warn: warn = "\n\n[Error: Claude refusal]" if stop_reason == "refusal" else _cut_warning(stop_reason, got_message_stop)
     if current_block:
         if current_block["type"] == "tool_use":
             try: current_block["input"] = json.loads(tool_json_buf) if tool_json_buf else {}
@@ -404,18 +405,19 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False, *, 
         return blocks
     else:
         tc_buf = {}  # index -> [{id, name, args}, ...]
-        last_usage = None
+        last_usage = finish = None; done = False
         reasoning_text = ""
         for line in resp_lines:
             if not line: continue
             line = line.decode('utf-8', errors='replace') if isinstance(line, bytes) else line
             if not line.startswith("data:"): continue
             data_str = line[5:].lstrip()
-            if data_str == "[DONE]": break
+            if data_str == "[DONE]": done = True; break
             try: evt = json.loads(data_str)
             except: continue
             if not isinstance(evt, dict): continue
             ch = (evt.get("choices") or [{}])[0]
+            finish = ch.get("finish_reason") or finish
             delta = ch.get("delta") or {}
             if rc := delta.get("reasoning_content") or delta.get("reasoning", ""):
                 reasoning_text += rc; yield rc
@@ -438,6 +440,8 @@ def _parse_openai_sse(resp_lines, api_mode="chat_completions", gemini=False, *, 
                 if gemini and (sig := _gemini_call_signature(tc)): cur["_gemini_signature"] = sig
             last_usage = evt.get("usage") or last_usage
         stats.update(_record_usage(last_usage, api_mode))
+        empty = not (content_text or reasoning_text or tc_buf)  # left to _stream_with_retry
+        if warn := _cut_warning(finish, done or empty): content_text += warn; yield warn
         blocks = []
         if reasoning_text: blocks.append({"type": "thinking", "thinking": reasoning_text})
         if content_text: blocks.append({"type": "text", "text": content_text})
@@ -504,13 +508,15 @@ def _parse_openai_json(data, api_mode="chat_completions", gemini=False, *, stats
             marker = f"[!!! output truncated: {reason}]"
             blocks.append({"type": "text", "text": marker}); yield marker
     else:
-        msg = (data.get("choices") or [{}])[0].get("message", {})
+        ch = (data.get("choices") or [{}])[0]; msg = ch.get("message", {})
         reasoning = msg.get("reasoning_content") or msg.get("reasoning", "")
         if reasoning:
             blocks.append({"type": "thinking", "thinking": reasoning})
         content = msg.get("content", "")
         if content:
             blocks.append({"type": "text", "text": content}); yield content
+        if warn := _cut_warning(ch.get("finish_reason")):
+            blocks.append({"type": "text", "text": warn}); yield warn
         for tc in (msg.get("tool_calls") or []):
             fn = tc.get("function", {})
             try: args = json.loads(fn.get("arguments", "")) if fn.get("arguments") else {}

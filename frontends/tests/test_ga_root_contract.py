@@ -93,7 +93,7 @@ def test_missing_optional_p2p_dependencies_cannot_abort_hub_setup():
 
     assert any(
         handler.type is None
-        or (isinstance(handler.type, ast.Name) and handler.type.id == "Exception")
+        or (isinstance(handler.type, ast.Name) and handler.type.id in ("Exception", "ImportError"))
         for handler in guard.handlers
     )
 

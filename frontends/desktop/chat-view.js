@@ -15,20 +15,21 @@ export function composerLayout(props) {
 
 function useSuggest({ h, cloneElement, useState, useEffect, bridgeFetch, sid, turn, model,
                       draft, editorRef, isGenerating, disabled, input }) {
-  const mode = draft.getState().suggestMode ?? 'off';
-  const [hint, setHint] = useState('');
+  const { suggestMode: mode = 'off', suggestHint: hint = '', text } = draft.getState();
+  const setHint = suggestHint => draft.setState({ suggestHint });
   const [prev] = useState({ mode, turn });
   useEffect(() => {
-    const trigger = mode !== prev.mode || (prev.running && turn && turn !== prev.turn);
+    const trigger = mode !== prev.mode || (mode !== 'off' && prev.running && turn && turn !== prev.turn);
     Object.assign(prev, { mode, turn, running: isGenerating || (prev.running && !turn && !disabled) });
-    if (!trigger || mode === 'off' || (!turn && mode === 'fast') || isGenerating || disabled || draft.getState().text) return setHint('');
-    let active = true;
-    setHint(null);
-    bridgeFetch(`/session/${sid ?? 'new'}/suggest?mode=${mode}&turn=${turn ?? 0}`, { method: 'POST' })
-      .catch(() => ({ text: '' })).then(({ text }) => { if (active) setHint(text); });
-    const unsubscribe = draft.subscribe(s => { if (s.text) { active = false; setHint(''); } });
-    return () => { active = false; unsubscribe(); };
-  }, [sid, turn, model, mode, draft, isGenerating, disabled]);
+    if (hint !== '' && (isGenerating || text || mode === 'off' || (!sid && mode !== 'full'))) setHint('');
+    if (!trigger || disabled || (!sid && mode !== 'full')) return;
+    if (mode !== 'off' && !isGenerating && !text) setHint(null);
+    bridgeFetch(`/session/${sid ?? 'new'}/suggest?mode=${mode}`, { method: 'POST' })
+      .catch(() => ({ text: '' })).then(({ text }) => {
+        const state = draft.getState();
+        if (state.suggestMode === mode && state.suggestHint === null) setHint(text);
+      });
+  }, [sid, turn, model, mode, draft, isGenerating, disabled, !!text]);
 
   const selector = h('select', { className: 'ga-suggest', 'aria-label': 'Suggest', title: 'Suggest', value: mode,
     onChange: e => draft.setState({ suggestMode: e.target.value }) },

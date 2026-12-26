@@ -1,4 +1,5 @@
-import json, re, llmcore
+import json, re, threading, llmcore
+from plugins.hooks import register
 if __package__: from .btw_cmd import side_ask
 else: from btw_cmd import side_ask
 
@@ -31,11 +32,11 @@ def _ask(ag, model, prompt):
     return (it.get('outputs') or [it['done']])[-1]
 
 @llmcore.silent()
-def suggest(agent, ag=None, instruction=''):
+def suggest(agent, ag=None, instruction='', should_stop=None):
     if instruction: instruction += '\n'
     if ag is None:
         text = side_ask(agent.llmclient.backend, _FAST.format(instruction=instruction), after_reply=True,
-                        reasoning_effort='low', max_retries=0, uncached_tail=1)
+                        reasoning_effort='low', max_retries=0, uncached_tail=1, should_stop=should_stop)
     else:
         context = _FULL.format(log_path=agent.log_path) if getattr(agent, 'all_outputs', None) else ''
         text = _ask(ag, agent.llm_no, context + _NEXT.format(instruction=instruction))
@@ -44,3 +45,37 @@ def suggest(agent, ag=None, instruction=''):
     if not match: return ''
     try: return json.loads(match[1]).strip()
     except ValueError: return ''
+
+def predict(agent):
+    mode = getattr(agent, 'suggest_mode', 'off')
+    if mode == 'off' or (mode == 'fast' and not getattr(agent, 'all_outputs', None)): return
+    target = getattr(agent, '_loop', None) or agent  # Only Loop's own output may be auto-sent.
+    q = getattr(agent, '_current_queue', None)  # Desktop's empty session has no GA yet.
+    def stopped(): return hasattr(agent, 'task_queue') and (agent._current_queue is not q or not agent.task_queue.empty())
+    target.suggestion = None
+    def run():
+        try:
+            if mode == 'full' and not getattr(target, '_controller', None): target._controller = init_full()
+            if stopped(): return
+            text = suggest(agent, target._controller if mode == 'full' else None, getattr(target, 'instruction', ''), stopped)
+        except Exception: text = ''
+        if not stopped(): target.suggestion = text
+    threading.Thread(target=run, daemon=True).start()
+
+def set_mode(agent, mode):
+    if mode == getattr(agent, 'suggest_mode', 'off'): return
+    agent.suggest_mode, agent.suggestion = mode, ''
+    if not getattr(agent, 'is_running', False): predict(agent)
+
+@register('agent_before')
+def _clear(ctx):
+    agent = ctx['handler'].parent
+    for target in (agent, getattr(agent, '_loop', None)):
+        if target is None: continue
+        target.suggestion = ''
+        if ag := getattr(target, '_controller', None): ag.abort()
+
+@register('agent_after')
+def _done(ctx):
+    agent = ctx['handler'].parent
+    if ctx['exit_reason'].get('result') == 'CURRENT_TASK_DONE' and not agent.stop_sig: predict(agent)

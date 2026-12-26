@@ -246,8 +246,6 @@ class Session:
     partial: Optional[dict] = None
     status: str = "idle"  # idle|running|error|cancelled
     agent: Any = None
-    suggest_agent: Any = None
-    suggest_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_restore: bool = False  # Only records read back from storage await restoration.
     thread: Optional[threading.Thread] = None
     cancel_requested: bool = False
@@ -762,6 +760,7 @@ class AgentManager:
                 from desktop_history import restore_agent
                 meta = restore_agent(agent, self.ga_root, self._session_dict(sess))
                 sess.log_refs = meta["log_refs"]
+            agent.suggest_mode = getattr(sess, "suggest_mode", "off")
             agent.inc_out = True
             agent.verbose = True
             threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
@@ -2355,18 +2354,13 @@ async def restore_handler(request):
 
 
 async def session_suggest_handler(request):
-    from suggest import init_full, suggest
+    from frontends import suggest
     sid, mode = request.match_info["sid"], request.query.get("mode")
     sess = Session(id=sid) if sid == "new" else manager.get_session(sid)
-    async with sess.suggest_lock:
-        if (mode not in ("fast", "full") or sess.status != "idle"
-                or (mode == "fast" and (not sess.agent or not sess.msg_seq))
-                or str(sess.msg_seq) != request.query.get("turn")):
-            return json_ok({"text": ""})
-        if mode == "full" and not sess.suggest_agent:
-            sess.suggest_agent = await asyncio.to_thread(init_full)
-        predictor = sess.suggest_agent if mode == "full" else None
-        return json_ok({"text": await _run_worker_to_completion(suggest, sess.agent or sess, predictor)})
+    agent = sess.agent or sess
+    if mode in ("off", "fast", "full"): suggest.set_mode(agent, mode)
+    while (text := getattr(agent, "suggestion", "")) is None: await asyncio.sleep(.1)
+    return json_ok({"text": text})
 
 
 async def session_model_handler(request):

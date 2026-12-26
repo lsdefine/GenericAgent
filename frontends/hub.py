@@ -43,6 +43,7 @@ class HubClient:
                 async with websockets.connect(URL, open_timeout=3, max_size=None) as ws:
                     self._ws, self._lp = ws, asyncio.get_running_loop()
                     caps = [k for k, v in (('get', self.get_outputs), ('put', self.put_task), ('abort', self.abort), ('llm', self.llm), ('inject', self.inject)) if v]
+                    if 'suggest' in self.extra_ops: caps.append('suggest')
                     await ws.send(json.dumps({'op': 'hello', 'name': self.name, 'pid': os.getpid(),
                                               'fixed': self.fixed, 'caps': caps, 'sub': self.sub}))
                     async for raw in ws: await self._on_cmd(ws, json.loads(raw))

@@ -126,9 +126,10 @@ function useVisiblePoll(runtime, tick, delay, revision=0) {
       clearTimeout(timer);
       if (busy || document.hidden || ac.signal.aborted) return;
       busy = true;
-      try { await tick(ac.signal); } finally {
+      let next;
+      try { next = await tick(ac.signal); } finally {
         busy = false;
-        if (!ac.signal.aborted && !document.hidden) timer = setTimeout(poll, delay());
+        if (!ac.signal.aborted && !document.hidden) timer = setTimeout(poll, next ?? delay());
       }
     }
     document.addEventListener('visibilitychange', poll); poll();
@@ -396,7 +397,8 @@ function RemoteModels({runtime,params,en,online,run}) {
     h('div',slot('model-menu-body'),rows?.map(option),message&&h('div',slot('model-menu-empty',{role:'status'}),message)));
   return h('div',slot('model-selector',{ref:root}),chip,menu);
 }
-function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
+function RemoteComposer({runtime,params,en,live,status,onRefresh}) {
+  const {run,suggest_mode:mode,suggestion}=live;
   const {h,useRef,useState,useEffect}=runtime, [draft,setDraft]=useState(''),[pending,setPending]=useState(false),[notice,setNotice]=useState('');
   const lock=useRef(false),last=useRef(null),mounted=useRef(true);
   useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
@@ -420,18 +422,30 @@ function RemoteComposer({runtime,params,en,run,status,onRefresh}) {
     } catch { if(mounted.current)setNotice(en?'Delivery unconfirmed. Check history before retrying.':'未确认送达，请先查看会话再决定是否重试。'); }
     finally { lock.current=false;if(mounted.current){setPending(false);onRefresh();} }
   }
+  const [dismissed,dismiss]=useState(false);
+  useEffect(()=>dismiss(false),[live.sig, mode]);
+  const show=online&&can&&!run&&mode&&mode!=='off'&&!dismissed&&!draft;
+  const selector=online&&mode&&caps.includes('suggest')&&h('select',{'aria-label':'Suggest',value:mode,disabled:pending,
+    onChange:async e=>{
+      try { const r=await hubPost('suggest',{name:params.name,mode:e.target.value}); if(r.error)setNotice(r.error); }
+      catch { setNotice(en?'Not connected':'尚未连接'); }
+      if(mounted.current)onRefresh();
+    }},h('option',{value:'off'},'Suggest: Off'),h('option',{value:'fast'},'Fast'),h('option',{value:'full'},'Full'));
   const hint=!online?(en?'Not connected':'尚未连接'):!can?(en?'Action unavailable on this peer':'此会话不支持当前操作'):run?(en?'Task in progress':'远端任务运行中'):(en?'Message this session…':'给这个会话发消息…');
+  const placeholder=show&&suggestion===null?'Predicting…':show&&suggestion?'⇥ Tab   '+suggestion:hint;
   const editor=useRef(null);
   useEffect(()=>{const el=editor.current;if(el){el.style.height='auto';el.style.height=el.scrollHeight+'px';}},[draft]);
-  const input = h('textarea',{'data-slot':'composer-rich-input',rows:1,ref:editor,'aria-label':en?'Remote message':'远端消息',placeholder:hint,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>setDraft(e.target.value),onKeyDown:e=>{
-      if(e.key==='Enter'&&!e.shiftKey&&!e.nativeEvent.isComposing&&e.keyCode!==229&&!run){e.preventDefault();act();}
+  const input = h('textarea',{'data-slot':'composer-rich-input',rows:1,ref:editor,'aria-label':en?'Remote message':'远端消息',placeholder,value:draft,disabled:pending||!online||!caps.includes('put'),maxLength:65536,onChange:e=>{setDraft(e.target.value);dismiss(true);},onKeyDown:e=>{
+      if(e.shiftKey||e.nativeEvent.isComposing||e.keyCode===229)return;
+      if(show&&suggestion&&(e.key==='Tab'||e.key==='Escape')){e.preventDefault();dismiss(true);if(e.key==='Tab')setDraft(suggestion);}
+      if(e.key==='Enter'&&!run){e.preventDefault();act();}
     }});
   const send = h('button',{type:'button','data-slot':'composer-cta','data-state':run?'stop':disabled?'disabled':'send',disabled,onClick:act,'aria-label':label,title:label},h('svg',{width:16,height:16,viewBox:'0 0 16 16',fill:'none','aria-hidden':true},run?h('rect',{x:3,y:3,width:10,height:10,rx:2,fill:'currentColor'}):h('path',{d:'M8 14V2m0 0L3 7m5-5l5 5',stroke:'currentColor',strokeWidth:1.5,strokeLinecap:'round',strokeLinejoin:'round'})));
   return h('footer',{className:'ga-remote-compose'},
     h('div',{'data-slot':'composer-surface'},
       h('div',{'data-slot':'composer-input-row'},input),
       h('div',{'data-slot':'composer-toolbar'},
-        h('div',{'data-slot':'composer-toolbar-left'}),
+        h('div',{'data-slot':'composer-toolbar-left'},selector),
         h('div',{'data-slot':'composer-toolbar-right'},
           caps.includes('llm')&&h(RemoteModels,{runtime,params,en,online,run}), send))),
     notice&&h('div',{className:'ga-remote-toast'},h('span',{role:'alert'},notice),h('button',{type:'button','aria-label':en?'Dismiss':'关闭提示',onClick:()=>setNotice('')},'×')));
@@ -447,7 +461,7 @@ function readingFor(key){
 function RemoteThread({runtime,params,lang}) {
   const {h,useState,useRef}=runtime,en=lang==='en', key=cachePrefix+JSON.stringify([params.scope,params.name]);
   const [c]=useState(()=>readSnapshot(key)), [,render]=useState(0),[status,setStatus]=useState('loading');
-  const [reading]=useState(()=>readingFor(key)), viewport=useRef(null),content=useRef(null), [rev,refresh]=useState(0), [run,setRun]=useState(Boolean(params.run));
+  const [reading]=useState(()=>readingFor(key)), viewport=useRef(null),content=useRef(null), [rev,refresh]=useState(0), [live,setLive]=useState(params), {run}=live;
   function persist(){saveSnapshot(key,c);render(n=>n+1);}
   useVisiblePoll(runtime,async signal=>{
     try {
@@ -458,7 +472,9 @@ function RemoteThread({runtime,params,lang}) {
       }
       if(signal.aborted)return;
       if(!r.same){if(!Array.isArray(r.tasks)||!Number.isInteger(r.nt))throw Error('Invalid index');mergeTasks(c,r,since);persist();}
-      c.run=Boolean(r.run);setRun(c.run);setStatus('online');
+      const {run,sig,suggest_mode,suggestion}=r;
+      c.run=!!run;setLive({run,sig,suggest_mode,suggestion});setStatus('online');
+      if(suggest_mode && suggestion===null)return 1200;
     } catch { if(!signal.aborted)setStatus('offline'); }
   },()=>c.run?5000:20000,rev);
   runtime.useEffect(()=>{
@@ -479,7 +495,7 @@ function RemoteThread({runtime,params,lang}) {
   return h('section',{className:'ga-remote-thread'},h('header',null,h('strong',null,params.title||params.name),h('small',null,params.hub+' · '+(status==='offline'?(en?'Offline · cached history':'离线 · 已缓存历史'):status==='loading'?(en?'Connecting…':'连接中…'):run?(en?'Running':'运行中'):(en?'Online':'在线')))),
     h('div',{className:'ga-remote-scroll',ref:viewport},h('div',{className:'ga-remote-scroll-content',ref:content},!c.tasks.length&&h('p',null,status==='loading'?(en?'Loading…':'正在载入…'):status==='offline'?(en?'No cached history':'暂无已缓存历史'):(en?'No history':'暂无历史')),
       c.tasks.map(t=>h('article',{key:t.i},h('div',{className:'ga-remote-prompt','data-role':'user'},t.input), (t.steps||[]).map(s=>h(RemoteStep,{key:JSON.stringify([s.j,t.input,s.title]),runtime,name:params.name,task:t,step:s,latest:last===t&&tail===s,c,persist,en,reading})))))),
-    h(RemoteComposer,{runtime,params,en,run,status,onRefresh:()=>refresh(n=>n+1)}));
+    h(RemoteComposer,{runtime,params,en,live,status,onRefresh:()=>refresh(n=>n+1)}));
 }
 function RemotePage(props){ return props.runtime.h(RemoteThread,{...props,key:JSON.stringify([props.params.scope,props.params.name])}); }
 

@@ -85,7 +85,7 @@ def test_desktop_hub_roundtrip(manager, monkeypatch):
                     peers.append(await asyncio.wait_for(arrivals.get(), 3))
                 assert len({p[1]["name"] for p in peers}) == 2
                 assert peers[0][1]["name"] == f"desktop-{sessions[0].id}"
-                assert set(peers[0][1]["caps"]) == {"get", "put", "abort", "llm", "inject"}
+                assert set(peers[0][1]["caps"]) == {"get", "put", "abort", "llm", "inject", "suggest"}
                 assert (await rpc(peers[0], "put_task", text="hello"))["accepted"]
                 await wait_for(lambda: not manager._session_has_unfinished_work(sessions[0]))
                 assert [m["content"] for m in sessions[0].messages] == ["hello", "answer:hello"]

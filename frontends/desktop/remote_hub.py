@@ -157,6 +157,9 @@ class RemoteDirectory:
             no = body.get('no')
             if type(no) is not int or no < 0: raise web.HTTPBadRequest()
             payload = {'no':no}
+        elif op == 'suggest':
+            if body.get('mode') not in ('off', 'fast', 'full'): raise web.HTTPBadRequest()
+            payload = {'mode':body['mode']}
         elif op != 'abort': raise web.HTTPNotFound()
         row = (await self.inventory()).get(name)
         if row is None: return web.json_response({'error':'offline'}, status=409)
@@ -188,3 +191,4 @@ def install(app, root):
     app.router.add_post('/remote-hub/abort', view.control)
     app.router.add_get('/remote-hub/llms', view.models)
     app.router.add_post('/remote-hub/llm', view.control)
+    app.router.add_post('/remote-hub/suggest', view.control)

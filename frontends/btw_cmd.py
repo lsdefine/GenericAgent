@@ -60,13 +60,17 @@ def _help_text():
 
 def side_ask(backend, prompt, *, deadline=None, after_reply=False, **options):
     """One turn on a snapshot. Copy the active transport, not the mixin's routing state."""
-    side = copy.copy(getattr(backend, 'current', backend))
+    import llmcore
     with backend.lock:
+        side = copy.copy(getattr(backend, 'current', backend))
+        side._cd = vars(backend).get('_cd', 0)  # MixinSession owns the trim cadence.
         side.history = copy.deepcopy(backend.history)
         side.system, side.tools = backend.system, copy.deepcopy(getattr(backend, 'tools', None))
     if after_reply and (not side.history or side.history[-1]['role'] != 'assistant'): return ''
     side.__dict__.update(options)
     msgs = side.history + [{'role': 'user', 'content': [{'type': 'text', 'text': prompt}]}]
+    llmcore.trim_messages_history(msgs, side)
+    if side.stats['ctx'] > side.context_win * 3: return ''  # Even the protected tail is too large.
     wire = side.make_messages(msgs) if hasattr(side, 'make_messages') else msgs
     text = ''
     for chunk in side.raw_ask(wire):

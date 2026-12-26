@@ -57,6 +57,55 @@ def clean_reply(text):
     return re.sub(r"\n{3,}", "\n\n", text).strip() or "..."
 
 
+def extract_progress(text, limit=120):
+    """Return the newest concise <summary> from a (cumulative) streaming transcript."""
+    matches = SUMMARY_RE.findall(text or "")
+    if not matches:
+        return ""
+    return re.sub(r"\s+", " ", matches[-1]).strip()[:limit]
+
+
+def format_elapsed(seconds):
+    seconds = int(max(0, seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    return f"{seconds // 60}m{seconds % 60:02d}s"
+
+
+TURN_MARK_RE = re.compile(r"^[ \t]*\**LLM Running \(Turn \d+\) \.\.\.\**[ \t]*$", re.M)
+# 回显行及其后紧跟的输出行（到空行 / 下一个 Turn 标记 / 下一个 <summary> 为止）
+TOOL_RUN_RE = re.compile(r"^[ \t]*\U0001f6e0\ufe0f[^\n]*"
+                       r"(?:\n(?![ \t]*(?:\**LLM Running|<summary>|\Z))(?![ \t]*\n).*)*", re.M)
+LEAKED_TOOLS = ("code_run", "code_exec", "shell", "file_read", "file_write", "file_patch",
+                "web_scan", "web_execute_js", "vision", "asr", "image_gen", "ask_user",
+                "update_working_checkpoint", "start_long_term_update", "ssh_connect", "ssh_execute")
+LEAKED_CALL_RE = re.compile(r"^[ \t]*<(" + "|".join(LEAKED_TOOLS) + r")\b.*?(?=^[ \t]*(?:\**LLM Running|<summary>|\Z)|</\1>)",
+                            re.M | re.S)
+
+
+def clean_transcript(text):
+    """Drop streaming noise from a cumulative transcript, keeping ``[FILE:]`` markers.
+
+    流式过程里的 ``LLM Running (Turn N) ...`` 分隔行、``🛠️`` 工具回显、以及模型
+    误写进正文的裸工具调用（``<code_run ...>`` 等）只对调试有用；用户拿到最终
+    答复时看到它们只是刷屏，因此在这里统一丢掉。
+
+    附件标记不在这里处理：Telegram 之类的前端还要先按标记收集要上传的文件、
+    再把标记渲染成文件名，所以去标记交给 :func:`strip_transcript`。
+    """
+    text = text or ""
+    text = TOOL_RUN_RE.sub("", text)
+    text = LEAKED_CALL_RE.sub("", text)   # 必须早于 turn 标记：标记是裸调用的结束边界
+    text = TURN_MARK_RE.sub("", text)
+    return clean_reply(text)
+
+
+def strip_transcript(text):
+    """:func:`clean_transcript` plus attachment markers — what the user reads."""
+    text = strip_files(clean_transcript(text))
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def extract_files(text):
     return re.findall(r"\[FILE:([^\]]+)\]", text or "")
 
@@ -203,7 +252,7 @@ def format_restore():
 
 def build_done_text(raw_text):
     files = [p for p in extract_files(raw_text) if os.path.exists(p)]
-    body = strip_files(clean_reply(raw_text))
+    body = strip_transcript(raw_text)
     if files:
         body = (body + "\n\n" if body else "") + "\n".join(f"生成文件: {p}" for p in files)
     return body or "..."
@@ -259,6 +308,9 @@ class AgentChatMixin:
     source = "chat"
     split_limit = 1500
     ping_interval = 20
+    progress_forward = True   # 把本轮 <summary> 当进度消息推给用户，替代纯"还在处理中"心跳
+    progress_interval = 10    # 两条进度消息的最小间隔（秒）
+    progress_max = 3          # 单次任务最多几条进度，余量留给最终答复
 
     def __init__(self, agent, user_tasks):
         self.agent, self.user_tasks = agent, user_tasks
@@ -268,6 +320,15 @@ class AgentChatMixin:
 
     async def send_done(self, chat_id, raw_text, **ctx):
         await self.send_text(chat_id, build_done_text(raw_text), **ctx)
+
+    async def _notify(self, chat_id, text, **ctx):
+        """Best-effort side message: a failed progress/heartbeat must not kill the run loop."""
+        try:
+            await self.send_text(chat_id, text, **ctx)
+            return True
+        except Exception as e:
+            print(f"[{self.label}] notify failed: {e}")
+            return False
 
     async def handle_command(self, chat_id, cmd, **ctx):
         parts = (cmd or "").split()
@@ -316,26 +377,42 @@ class AgentChatMixin:
             return await self.run_agent(chat_id, cmd, **ctx)
         return await self.send_text(chat_id, HELP_TEXT, **ctx)
 
+    def _agent_for(self, chat_id):
+        """Agent serving this conversation; override for per-chat agent instances."""
+        return self.agent
+
     async def run_agent(self, chat_id, text, **ctx):
         state = {"running": True}
         self.user_tasks[chat_id] = state
+        agent = self._agent_for(chat_id)
         try:
-            await self.send_text(chat_id, "思考中...", **ctx)
-            dq = self.agent.put_task(f"{FILE_HINT}\n\n{text}", source=self.source)
-            last_ping = time.time()
+            fwd_ok = await self._notify(chat_id, "思考中...", **ctx)
+            dq = agent.put_task(f"{FILE_HINT}\n\n{text}", source=self.source)
+            started = last_ping = time.time()
+            last_step, step_no = "", 0
             while state["running"]:
                 try:
                     item = await asyncio.to_thread(dq.get, True, 3)
                 except Q.Empty:
-                    if self.agent.is_running and time.time() - last_ping > self.ping_interval:
-                        await self.send_text(chat_id, "⏳ 还在处理中，请稍等...", **ctx)
-                        last_ping = time.time()
+                    now = time.time()
+                    if fwd_ok and agent.is_running and now - last_ping > self.ping_interval:
+                        fwd_ok = await self._notify(chat_id, f"⏳ 还在处理中（已 {format_elapsed(now - started)}）", **ctx)
+                        last_ping = now
+                    continue
+                if "next" in item:
+                    if self.progress_forward and fwd_ok:
+                        step, now = extract_progress(item.get("next", "")), time.time()
+                        if (step and step != last_step and step_no < self.progress_max
+                                and now - last_ping >= self.progress_interval):
+                            step_no += 1
+                            fwd_ok = await self._notify(chat_id, f"步骤{step_no}：{step}", **ctx)
+                            last_step, last_ping = step, now
                     continue
                 if "done" in item:
                     await self.send_done(chat_id, item.get("done", ""), **ctx)
                     break
             if not state["running"]:
-                await self.send_text(chat_id, "⏹️ 已停止", **ctx)
+                await self._notify(chat_id, "⏹️ 已停止", **ctx)
         except Exception as e:
             import traceback
             print(f"[{self.label}] run_agent error: {e}")

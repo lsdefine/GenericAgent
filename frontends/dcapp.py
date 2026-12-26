@@ -3,7 +3,7 @@
 #   Bot → Privileged Gateway Intents → MESSAGE CONTENT INTENT → 打开
 # pip install discord.py
 
-import asyncio, json, os, queue as Q, re, sys, threading, time
+import asyncio, json, os, re, sys, threading, time
 from collections import OrderedDict
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -11,7 +11,8 @@ from agentmain import GeneraticAgent
 from chatapp_common import (
     AgentChatMixin, build_done_text, ensure_single_instance, extract_files,
     public_access, redirect_log, require_runtime, split_text, strip_files, clean_reply,
-    HELP_TEXT, FILE_HINT, format_restore,
+    strip_transcript, extract_progress,
+    HELP_TEXT, format_restore,
     _handle_continue_frontend, _reset_conversation,
 )
 from llmcore import mykeys
@@ -36,34 +37,16 @@ EXIT_THREAD_TEXTS = {"退出该子区", "退出此子区", "退出子区"}
 os.makedirs(MEDIA_DIR, exist_ok=True)
 
 
-def _extract_discord_progress(text):
-    """Return the newest concise <summary> from a streaming transcript."""
-    matches = re.findall(r"<summary>\s*(.*?)\s*</summary>", text or "", flags=re.DOTALL)
-    if not matches:
-        return ""
-    summary = re.sub(r"\s+", " ", matches[-1]).strip()
-    return summary[:120]
-
-
 def _strip_discord_transcript(text):
-    """Hide LLM/tool transcript noise while preserving the final natural reply."""
-    text = text or ""
-    text = re.sub(r"^\s*\*?\*?LLM Running \(Turn \d+\) \.\.\.\*?\*?\s*$", "", text, flags=re.M)
-    text = re.sub(r"^\s*🛠️\s+.*?(?=^\s*(?:\*?\*?LLM Running|<summary>|$))", "", text, flags=re.M | re.DOTALL)
-    text = re.sub(r"^\s*(?:✅|❌|ERR|STDOUT|PAT\b|RC\b).*?$", "", text, flags=re.M)
-    text = re.sub(r"<tool_use>.*?</tool_use>", "", text, flags=re.DOTALL)
-    text = clean_reply(text)
-    return strip_files(text).strip()
+    """Discord 侧沿用的旧名，实际清洗逻辑已统一到 chatapp_common.strip_transcript。"""
+    return strip_transcript(text)
 
 
 def _display_done_text(text):
     body = _strip_discord_transcript(text)
     if body and body != "...":
         return body
-    summaries = re.findall(r"<summary>\s*(.*?)\s*</summary>", text or "", flags=re.DOTALL)
-    if summaries:
-        return re.sub(r"\s+", " ", summaries[-1]).strip() or "..."
-    return "..."
+    return extract_progress(text, limit=10000) or "..."
 
 
 class DiscordApp(AgentChatMixin):
@@ -177,6 +160,10 @@ class DiscordApp(AgentChatMixin):
                 self._agents.move_to_end(chat_id)
             return ga
 
+    def _agent_for(self, chat_id):
+        """Per-chat isolated agent; the shared run loop lives in AgentChatMixin."""
+        return self._get_agent(chat_id)
+
     async def _download_attachments(self, message):
         """Download attachments/images to MEDIA_DIR, return list of local paths."""
         paths = []
@@ -279,46 +266,6 @@ class DiscordApp(AgentChatMixin):
         if op == "/new":
             return await self.send_text(chat_id, _reset_conversation(ga), **ctx)
         return await self.send_text(chat_id, HELP_TEXT, **ctx)
-
-    async def run_agent(self, chat_id, text, **ctx):
-        """Run the isolated per-chat Discord agent."""
-        ga = self._get_agent(chat_id)
-        state = {"running": True}
-        self.user_tasks[chat_id] = state
-        try:
-            await self.send_text(chat_id, "思考中...", **ctx)
-            dq = ga.put_task(f"{FILE_HINT}\n\n{text}", source=self.source)
-            last_ping = time.time()
-            last_step = ""
-            step_no = 0
-            while state["running"]:
-                try:
-                    item = await asyncio.to_thread(dq.get, True, 3)
-                except Q.Empty:
-                    if ga.is_running and time.time() - last_ping > self.ping_interval:
-                        await self.send_text(chat_id, "⏳ 还在处理中，请稍等...", **ctx)
-                        last_ping = time.time()
-                    continue
-                if "next" in item:
-                    step = _extract_discord_progress(item.get("next", ""))
-                    if step and step != last_step:
-                        step_no += 1
-                        await self.send_text(chat_id, f"步骤{step_no}：{step}", **ctx)
-                        last_step = step
-                        last_ping = time.time()
-                    continue
-                if "done" in item:
-                    await self.send_done(chat_id, item.get("done", ""), **ctx)
-                    break
-            if not state["running"]:
-                await self.send_text(chat_id, "⏹️ 已停止", **ctx)
-        except Exception as e:
-            import traceback
-            print(f"[{self.label}] run_agent error: {e}")
-            traceback.print_exc()
-            await self.send_text(chat_id, f"❌ 错误: {e}", **ctx)
-        finally:
-            self.user_tasks.pop(chat_id, None)
 
     async def _handle_message(self, message):
         # Ignore self

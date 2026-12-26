@@ -214,7 +214,7 @@ def render_sidebar():
     if mode != state.suggest_mode:
         _clear_suggestion(reset=True)
         state.suggest_mode = mode
-        if mode != 'off' and idle and agent.all_outputs:
+        if idle and (mode == 'full' or mode == 'fast' and agent.all_outputs):
             state._turn = time.time_ns()
             _predict()
         st.rerun(scope='app')

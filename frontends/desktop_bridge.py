@@ -2356,16 +2356,17 @@ async def restore_handler(request):
 
 async def session_suggest_handler(request):
     from suggest import init_full, suggest
-    sess = manager.get_session(request.match_info["sid"])
-    mode = request.query.get("mode")
+    sid, mode = request.match_info["sid"], request.query.get("mode")
+    sess = Session(id=sid) if sid == "new" else manager.get_session(sid)
     async with sess.suggest_lock:
-        if (mode not in ("fast", "full") or not sess.agent or sess.status != "idle"
+        if (mode not in ("fast", "full") or sess.status != "idle"
+                or (mode == "fast" and (not sess.agent or not sess.msg_seq))
                 or str(sess.msg_seq) != request.query.get("turn")):
             return json_ok({"text": ""})
         if mode == "full" and not sess.suggest_agent:
             sess.suggest_agent = await asyncio.to_thread(init_full)
         predictor = sess.suggest_agent if mode == "full" else None
-        return json_ok({"text": await _run_worker_to_completion(suggest, sess.agent, predictor)})
+        return json_ok({"text": await _run_worker_to_completion(suggest, sess.agent or sess, predictor)})
 
 
 async def session_model_handler(request):

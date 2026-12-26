@@ -17,11 +17,14 @@ function useSuggest({ h, cloneElement, useState, useEffect, bridgeFetch, sid, tu
                       draft, editorRef, isGenerating, disabled, input }) {
   const mode = draft.getState().suggestMode ?? 'off';
   const [hint, setHint] = useState('');
+  const [prev] = useState({ mode, turn });
   useEffect(() => {
-    if (!sid || !turn || mode === 'off' || isGenerating || disabled || draft.getState().text) return setHint('');
+    const trigger = mode !== prev.mode || (prev.running && turn && turn !== prev.turn);
+    Object.assign(prev, { mode, turn, running: isGenerating || (prev.running && !turn && !disabled) });
+    if (!trigger || mode === 'off' || (!turn && mode === 'fast') || isGenerating || disabled || draft.getState().text) return setHint('');
     let active = true;
     setHint(null);
-    bridgeFetch(`/session/${sid}/suggest?mode=${mode}&turn=${turn}`, { method: 'POST' })
+    bridgeFetch(`/session/${sid ?? 'new'}/suggest?mode=${mode}&turn=${turn ?? 0}`, { method: 'POST' })
       .catch(() => ({ text: '' })).then(({ text }) => { if (active) setHint(text); });
     const unsubscribe = draft.subscribe(s => { if (s.text) { active = false; setHint(''); } });
     return () => { active = false; unsubscribe(); };

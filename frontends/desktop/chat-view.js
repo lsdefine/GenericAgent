@@ -8,9 +8,30 @@ export function chatLayout({ h, empty, body, composer }) {
 export function composerLayout(props) {
   const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
   const { input, selector } = useSuggest(props);
-  const row = (name, ...children) => h('div', { 'data-slot': `composer-${name}` }, ...children);
-  return row('surface', status, files, popovers, row('input-row', input),
-    row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, submit)));
+  const row = (name, ...children) => h('div', { key: name, 'data-slot': `composer-${name}` }, ...children);
+  return [
+    row('meta', status, h(TurnStats, { ...props, key: props.sid })),
+    row('surface', files, popovers, row('input-row', input),
+      row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, submit))),
+  ];
+}
+
+function TurnStats({ h, last, turnStartedAt, isGenerating, disabled, useState, useEffect }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!isGenerating) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [isGenerating]);
+  const start = last?.turn_started ? last.turn_started * 1000 : isGenerating && turnStartedAt;
+  const ms = start ? now - start : last?.executionMs;
+  if (disabled || !Number.isFinite(ms) || (isGenerating && !start)) return null;
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  const clock = [Math.floor(secs / 60), secs % 60].map(n => String(n).padStart(2, '0')).join(':');
+  const [usage, title] = (isGenerating && !last?.turn_started ? null : last?.usageLabel) || [];
+  const text = `${isGenerating ? '' : '✓ '}${clock}${usage ? ` · ${usage}` : ''}`;
+  return h('span', { className: 'ga-turn-stats', title: [text, title].filter(Boolean).join('\n') }, text);
 }
 
 function useSuggest({ h, cloneElement, useEffect, bridgeFetch, sid, turn,

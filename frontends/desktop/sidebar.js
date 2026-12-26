@@ -425,7 +425,7 @@ function RemoteComposer({runtime,params,en,live,status,onRefresh}) {
   const [dismissed,dismiss]=useState(false);
   useEffect(()=>dismiss(false),[live.sig, mode]);
   const show=online&&can&&!run&&mode&&mode!=='off'&&!dismissed&&!draft;
-  const selector=online&&mode&&caps.includes('suggest')&&h('select',{'aria-label':'Suggest',value:mode,disabled:pending,
+  const selector=online&&mode&&caps.includes('suggest')&&h('select',{className:'ga-suggest','aria-label':'Suggest',value:mode,disabled:pending,
     onChange:async e=>{
       try { const r=await hubPost('suggest',{name:params.name,mode:e.target.value}); if(r.error)setNotice(r.error); }
       catch { setNotice(en?'Not connected':'尚未连接'); }

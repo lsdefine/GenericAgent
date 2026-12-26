@@ -648,6 +648,16 @@
 }
 
 /* Main chat composer: layout in chat-view.js, shared editor defaults in Desktop. */
+[data-slot="composer-meta"] { display:flex; align-items:center; gap:.375rem; padding-inline:.75rem; }
+[data-slot="composer-meta"]:not(:empty) { margin-bottom:.25rem; }
+[data-slot="composer-meta"] [data-slot="composer-status-stack"] { padding:0; }
+[data-slot="composer-meta"] [data-slot="status-running"] { white-space:nowrap; padding-block:.075rem; }
+.ga-turn-stats { font-size:.6875rem; padding-block:.075rem; font-variant-numeric:tabular-nums;
+  color:var(--ui-text-secondary); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ga-turn-stats:only-child { background:var(--ui-control-hover-background); border-radius:1rem; padding-inline:.5rem; }
+/* Hide the host's mount-relative timers only while the replacement is present. */
+.chat-view-root:has(.ga-turn-stats) :is([data-slot="indicator-timer"], [data-slot="stream-indicator"][data-stall]),
+body:has(.ga-turn-stats) .ga-statusbar-group:last-child .ga-statusbar-item:has(.ga-statusbar-spinner) { display:none; }
 .chat-view-root .ga-suggest {
   color: var(--ui-text-secondary);
   background: transparent;

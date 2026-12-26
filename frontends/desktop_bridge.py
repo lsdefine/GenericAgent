@@ -187,6 +187,16 @@ def _get_ui_lang() -> str:
         return "zh"
 
 
+def _usage_label(agent, partial):
+    # Keep the last visible reading while the next API call has no usage yet.
+    with contextlib.suppress(Exception):  # Optional stats must never interrupt streaming.
+        from frontends.cost_tracker import usage_label
+        label = usage_label(agent, partial["turn_started"])
+        if label[0]:
+            partial["usageLabel"] = label
+    return partial.get("usageLabel", ("", ""))
+
+
 def empty_turn_fallback() -> str:
     lang = _get_ui_lang()
     return _EMPTY_TURN_MICROCOPY.get(lang, _EMPTY_TURN_MICROCOPY["zh"])
@@ -1192,8 +1202,9 @@ class AgentManager:
                                         _segs[_idx] = str(_outs[-1])
                                         if len(_outs) >= 2 and _idx >= 1:
                                             _segs[_idx - 1] = str(_outs[-2])
-                                    # Push partial to frontend via WS for real-time streaming
+                                    _turn_start = sess.partial["turn_started"]
                                     hub.emit({"type": "partial-update", "sessionId": sess.id,
+                                              "turn_started": _turn_start, "usageLabel": _usage_label(agent, sess.partial),
                                               "content": sess.partial["content"],
                                               "turn_segs": list(_segs), "curr_turn": _idx})
                         if "done" in item:
@@ -1237,7 +1248,6 @@ class AgentManager:
                 if sess.active_turn_id != turn_id:
                     return
                 turn_started = sess.partial.get("turn_started") if sess.partial else None
-                sess.partial = None
                 full = strip_final_info_marker(full)
                 import plan_state
                 plan_state.sync_plan_path_from_text(sess, full, sess.cwd or self.ga_root)
@@ -1247,7 +1257,9 @@ class AgentManager:
                 if _final_segs:
                     msg_extra["turn_segs"] = _final_segs
                 if turn_started:
+                    msg_extra["usageLabel"] = _usage_label(agent, sess.partial)
                     msg_extra["executionMs"] = round((time.time() - turn_started) * 1000)
+                sess.partial = None
                 self.add_message(sess, "assistant", full, **msg_extra)
                 sess.running_llm_no = None
                 sess.running_model = None
@@ -1286,7 +1298,8 @@ class AgentManager:
                 "status": sess.status,
                 "hasUnfinishedWork": self._session_has_unfinished_work(sess),
                 "messages": msgs,
-                "partial": dict(sess.partial) if sess.partial else None,
+                "partial": dict(sess.partial, usageLabel=_usage_label(sess.agent, sess.partial))
+                           if sess.partial else None,
                 "plan": plan_state.desktop_plan_payload_from_session(sess, self.ga_root),
                 "msgSeq": sess.msg_seq,
                 "updatedAt": sess.updated_at,

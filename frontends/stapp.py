@@ -12,8 +12,10 @@ sys.path.append(os.path.abspath(script_dir))
 import streamlit as st
 import time, json, re, threading, queue
 
+from html import escape
 from types import SimpleNamespace
 from frontends import suggest
+from frontends.cost_tracker import usage_label
 from functools import lru_cache
 from datetime import timedelta
 import agentmain
@@ -48,6 +50,9 @@ st.markdown("""
 [data-testid="stBottom"]{position:fixed!important;bottom:0!important;left:0!important;right:0!important;width:100vw!important;z-index:999;background:var(--background-color,#fff)}
 @media (min-width:768px){[data-testid="stSidebar"][aria-expanded="true"]~div [data-testid="stBottom"]{left:300px!important;width:calc(100vw - 300px)!important}}
 .stMainBlockContainer{padding-bottom:10rem!important}
+.ga-usage {display:flex; flex-wrap:wrap; justify-content:space-between; gap:0 1rem; padding:0 1.625rem;
+           font-size:.8125rem; font-variant-numeric:tabular-nums; opacity:.65; overflow-wrap:anywhere}
+@media(max-width:600px){.ga-usage{padding:0 1rem; font-size:.75rem}}
 [data-testid="stSidebar"] [data-testid="stMarkdownContainer"] hr,
 [data-testid="stSidebar"] hr{margin:0.55rem 0!important}
 [data-testid="stSidebar"] [data-testid="element-container"]:has(hr){margin:0!important;padding:0!important}
@@ -67,7 +72,6 @@ I18N = {
         'auto_on_cap': '🟢 已允许：约1分钟后启动，之后空闲30分钟再触发',
         'auto_off_cap': '🔴 自主行动已停止',
         'auto_prompt': '[AUTO]🤖 用户已经离开超过30分钟，作为自主智能体，请阅读自动化sop，执行自动任务。',
-        'detached_running': '⏳ 后台任务运行中…（本页已刷新，实时流不再接入；完成后自动刷新）',
         'get_token': '🔑 获取 Token',
         'get_token_toast': '已打开浏览器',
         'need_mykey': '⚠️ 请配置 mykey.py',
@@ -85,7 +89,6 @@ I18N = {
         'auto_on_cap': '🟢 On: first run ~1min, then every 30min idle',
         'auto_off_cap': '🔴 Auto-action disabled',
         'auto_prompt': '[AUTO]🤖 User has been idle for over 30 minutes. As an autonomous agent, read the automation SOP and execute automatic tasks.',
-        'detached_running': '⏳ A task is running in the background… (this page was refreshed, live stream not attached; will refresh when done)',
         'get_token': '🔑 Get Token',
         'get_token_toast': 'Opened in browser',
         'need_mykey': '⚠️ Please set mykey.py',
@@ -234,7 +237,8 @@ def render_sidebar():
             st.session_state.portal_wait = tuple(n for _, n, _ in agent.list_llms())
             _sp(); st.rerun(scope="app")
 
-idle = not agent.is_running and state.get('display_queue') is None
+task = getattr(agent, '_ui_task', None)
+idle = not agent.is_running and not (task and task.queue)
 hint = getattr(loop or agent, 'suggestion', '') if idle and mode != 'off' else ''
 pending = hint is None
 if loop and idle and not pending and (not hint or hint.startswith('/') or '停止循环' in hint):
@@ -303,49 +307,18 @@ def render_segments(segments, suffix='', key='h'):
         st.markdown(seg['content'] + suffix)
     if folds: render_folds(folds, key)
 
-def _start_main_task(prompt):
-    """Start a task whose queue can be drained across Streamlit reruns."""
-    state._turn = time.time_ns()
-    st.session_state.display_queue = agent.put_task(prompt, source="user")
-    st.session_state.task_start_ts = time.time()
-    st.session_state.pop('task_end_ts', None)
-
 def _cancel_main_task():
     agent.abort()
-    st.session_state.display_queue = None
+    agent._ui_task = None
 
-def _poll_main_task(max_items=256):
-    """Doorbell only — drain queue; render reads agent.all_outputs."""
-    dq = st.session_state.get("display_queue")
-    if dq is None: return None
-    done = None
-    for _ in range(max_items):
-        try: item = dq.get_nowait()
-        except queue.Empty: break
-        if "done" in item:
-            done = item["done"]
-            st.session_state.task_end_ts = time.time()
-            st.session_state.display_queue = None
-            break
-    return done
 
-def _render_stat_badge(is_running):
-    if 'task_start_ts' not in st.session_state: return
-    now = time.time()
-    end_ts = now if is_running else st.session_state.get('task_end_ts', now)
-    secs = max(0, int(end_ts - st.session_state.task_start_ts))
-    stats = dict(getattr(agent.llmclient.backend, 'stats', {}))
-    short = lambda n: f'{n / 1000:.0f}k' if n >= 1000 else str(n)
-    _p = []
-    if stats.get('t_start') and stats.get('t_ttft') is not None and stats['t_ttft'] != stats['t_start']:
-        _p.append(f"ttft{stats['t_ttft'] - stats['t_start']:.1f}s")
-    if stats.get('tps'): _p.append(f"{stats['tps']:.0f}t/s")
-    _tail = (' │ ' + '·'.join(_p)) if _p else ''
-    usage = ((f"{stats['session']} │ " if stats.get('session') else '') +
-             f"{short(stats['ctx'])} chars·{stats['msgs']}msgs │ "
-             f"in {short(stats.get('inp', 0))} toks·cached{short(stats.get('cached', 0))}·out{short(stats.get('out', 0))}{_tail}"
-             if 'ctx' in stats else '')
-    st.markdown(f'<div class="ga-stat-badge">{usage} │ {secs // 60}:{secs % 60:02d}</div>', unsafe_allow_html=True)
+def _render_usage():
+    if not task: return
+    elapsed, (usage, detail) = task.result or (time.time() - task.start, usage_label(agent, task.start, inline_ttft=True))
+    secs = max(0, int(elapsed))
+    clock = f"{'●' if task.queue else '✓'} {secs // 60:02}:{secs % 60:02}"
+    left = ' · '.join(filter(None, [clock, detail]))
+    _stats.html(f'<div class="ga-usage"><span>{escape(left)}</span><span>{escape(usage)}</span></div>')
 
 
 if not hasattr(agent, "_ui_messages"): agent._ui_messages = st.session_state.get("messages", [])
@@ -424,10 +397,10 @@ _js_ghost = r"""
 _ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps('' if loop else hint).replace('<', r'\u003c'))
 _embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
 
+_stats = (getattr(st, 'bottom', None) or st._bottom).empty()  # private name before 1.62
 _typed = st.chat_input("any task?")
 _injected = None if _typed else st.session_state.pop('_inject_prompt', None)  # typed run: keep parked
-if (_injected is None and not _typed and not agent.is_running
-        and st.session_state.get('display_queue') is None and getattr(agent, '_hub_inbox', None)):
+if _injected is None and not _typed and idle and getattr(agent, '_hub_inbox', None):
     try: _injected = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
     except IndexError: pass                    # another tab won the pop
 prompt = _typed or _injected or (hint if loop else '')
@@ -438,9 +411,6 @@ if prompt:
     elif loop: loop.suggestion = None
     def _reset_and_rerun():
         _cancel_main_task()
-        st.session_state.streaming = False
-        st.session_state.reply_ts = ""
-        st.session_state.current_prompt = ""
         st.session_state.last_reply_time = int(time.time())
         st.session_state.show_full_history = False
         st.rerun()
@@ -479,7 +449,7 @@ if prompt:
             {"role": "user", "content": prompt, "time": ts},
             {"role": "assistant", "content": answer, "time": ts},
         ])
-        st.rerun()  # preserve display_queue so resume path drains the running main task
+        st.rerun()  # keep the main task running
     if cmd.startswith("/export"):
         parts = cmd.split(maxsplit=1)
         sub = parts[1].strip() if len(parts) > 1 else ""
@@ -516,41 +486,36 @@ if prompt:
         _reset_and_rerun()
     # Regular prompt starts a new main task. Explicitly detach any prior task first;
     # sidebar-only reruns never pass through this branch, so they keep the queue.
-    if agent.is_running or st.session_state.get("display_queue") is not None:
+    if not idle:
         _cancel_main_task()
     st.session_state.messages.append({"role": "user", "content": prompt})
     if agent._hub and not prompt.startswith('/'): agent._hub.emit('turn', {'state': 'walk'})
     with st.chat_message("user"): st.markdown(prompt)
-    _start_main_task(prompt)
+    state._turn = time.time_ns()
+    # Like _ui_messages, the task belongs to the cached agent, not a browser tab.
+    task = agent._ui_task = SimpleNamespace(start=time.time(), queue=agent.put_task(prompt, source="user"), result=None)
 
-# Stream bubble is owned by the fragment below: a fragment atomically replaces
-# its *own* subtree on every rerun in all Streamlit versions, whereas writing
-# into a container created outside the fragment is version-dependent (pre-1.62
-# appends forever → duplicates; ≥1.62 resets/GCs → disappears). So never hoist
-# the host out of the fragment; paint the full desired state each tick.
-_owns_stream = st.session_state.get('display_queue') is not None
-if not _owns_stream and agent.is_running:
-    st.chat_message("assistant").markdown(T("detached_running"))
-
-@st.fragment(run_every=timedelta(seconds=1 if (_owns_stream or agent.is_running or pending) else 5))
+# Paint the live bubble inside the fragment: external containers accumulate on old Streamlit.
+dq = task.queue if task else None
+@st.fragment(run_every=timedelta(seconds=1 if (dq or agent.is_running or pending) else 5))
 def _tick():
-    """Poll every second while active and every five seconds while idle."""
-    # 1) Own stream: drain done, paint all_outputs
-    if _owns_stream:
-        done = _poll_main_task()
-        if done is not None:
-            if done:
-                st.session_state.messages.append({"role": "assistant", "content": done})
-                st.session_state.last_reply_time = int(time.time())
-            st.rerun(scope="app"); return
-        # Only paint all_outputs[-1] when worker is on *this* display_queue.
-        # After force-stop + immediate next prompt, UI already owns a new queue while
-        # agent still finishes / hasn't dequeued the new task → [-1] is the old task.
-        # Reading it would dump the old task's expanders into the new bubble.
-        # Gate on queue identity (no hub change).
-        _dq = st.session_state.get("display_queue")
+    if task is not getattr(agent, '_ui_task', None) or (dq and not task.queue):
+        st.rerun(scope='app')  # another tab started or finished a task
+    if dq:
+        for _ in range(256):
+            try: item = dq.get_nowait()
+            except queue.Empty: break
+            if 'done' not in item: continue
+            if task is not agent._ui_task: st.rerun(scope="app")
+            if item['done']:
+                state.messages.append({'role': 'assistant', 'content': item['done']})
+                state.last_reply_time = int(time.time())
+            task.result = time.time() - task.start, usage_label(agent, task.start, inline_ttft=True)
+            task.queue = None
+            st.rerun(scope='app')
+        # After stop + immediate submit, don't paint the previous task before dequeue.
         steps = (list(((agent.all_outputs or [{}])[-1].get("outputs")) or [])
-                 if _dq is getattr(agent, "_current_queue", None) else [])
+                 if dq is getattr(agent, "_current_queue", None) else [])
         live = re.sub(r'\**LLM Running \(Turn \d+\) \.\.\.\**\s*$', '',
                       (steps[-1] if steps else '') or '').rstrip()
         # Idempotent repaint inside the fragment's own subtree: the whole
@@ -559,27 +524,9 @@ def _tick():
         with st.chat_message("assistant"):
             render_folds([(_step_title(steps[i] or '', i), steps[i] or '') for i in range(max(0, len(steps) - 1))], key="live")
             st.markdown(live + " ▌")
-        _render_stat_badge(is_running=True)
-        return
-
-    # 2) Detached: salvage done from agent queue (refresh / 2nd tab)
-    dq = getattr(agent, "_current_queue", None)
-    if dq is not None and st.session_state.get('display_queue') is None:
-        while True:
-            try: item = dq.get_nowait()
-            except Exception: break
-            if isinstance(item, dict) and "done" in item:
-                if item["done"]:
-                    st.session_state.messages.append({"role": "assistant", "content": item["done"]})
-                st.rerun(scope="app"); return
-    if agent.is_running:
-        st.session_state['_saw_detached'] = True
-        return
-    if st.session_state.pop('_saw_detached', None):
-        st.rerun(scope="app"); return
-
-    # 3) Hub inbox: just wake a full run; the unified entrance pops it when idle (mimics typing)
-    if getattr(agent, '_hub_inbox', None) and st.session_state.get('display_queue') is None and not agent.is_running:
+    _render_usage()
+    if dq or agent.is_running: return
+    if getattr(agent, '_hub_inbox', None):
         st.rerun(scope="app"); return
 
     if mode != getattr(agent, 'suggest_mode', 'off') or (mode != 'off' and hint != getattr(loop or agent, 'suggestion', '')): st.rerun(scope='app')
@@ -592,19 +539,3 @@ def _tick():
             st.rerun(scope="app")
 
 _tick()
-
-# Badges project backend only: agent.is_running. task_start_ts is just UI clock for the stat line.
-_has_task_stats = 'task_start_ts' in st.session_state
-_is_running = bool(agent.is_running)
-if _has_task_stats and not _is_running:
-    _render_stat_badge(is_running=False)
-
-if _has_task_stats or _is_running:
-    st.markdown(
-        ('<div class="ga-run-badge">RUNNING</div>' if _is_running else '') +
-        '<style>.ga-run-badge,.ga-stat-badge{position:fixed;top:1.25rem;z-index:1000001;'
-        'padding:1px 10px;border-radius:12px;font-size:.72rem;font-weight:600;letter-spacing:.05em}'
-        '.ga-run-badge{right:2.8rem;background:rgba(255,75,75,.10);color:#ff4b4b;animation:gaPulse 1.2s ease-in-out infinite}'
-        '.ga-stat-badge{right:8.4rem;background:rgba(128,128,128,.1);color:#8a8a8a;'
-        'font-variant-numeric:tabular-nums;letter-spacing:0}'
-        '@keyframes gaPulse{50%{opacity:.35}}</style>', unsafe_allow_html=True)

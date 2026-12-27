@@ -1205,12 +1205,12 @@ class NativeToolClient:
             if isinstance(c, str): combined_content.append({"type": "text", "text": c})
             elif isinstance(c, list): combined_content.extend(c)
             if msg['role'] == 'user' and msg.get('tool_results'): tool_results.extend(msg['tool_results'])
-        tr_id_set = set();  tool_result_blocks = []
+        tr_id_set = set(); tool_result_blocks = []; text_results = []
         for tr in tool_results:
             tool_use_id, content = tr.get("tool_use_id", ""), tr.get("content", "")
             tr_id_set.add(tool_use_id)
             if tool_use_id: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tool_use_id, "content": tr.get("content", "")})
-            else: combined_content = [{"type": "text", "text": f'<tool_result>{content}</tool_result>'}] + combined_content
+            else: text_results.append({"type": "text", "text": f'<tool_result>{content}</tool_result>'})
         for tid in self._pending_tool_ids:
             if tid not in tr_id_set: tool_result_blocks.append({"type": "tool_result", "tool_use_id": tid, "content": ""})
         self._pending_tool_ids = []
@@ -1227,7 +1227,7 @@ class NativeToolClient:
                 c = media_block(c['source'] if isinstance(c.get('source'), dict) else {}, kind)
             elif kind not in _MEDIA_REFS and not c.get('text', '').strip(): continue
             filtered_content.append(c)
-        final_content = tool_result_blocks + filtered_content
+        final_content = [*tool_result_blocks, *text_results, *filtered_content]
         if not final_content: final_content = [{"type": "text", "text": "."}]
         merged = {"role": "user", "content": final_content}
         prompt_raw = '{"role": "user", "content": [\n' + ",\n".join(json.dumps(b, ensure_ascii=False) for b in final_content) + "]}"

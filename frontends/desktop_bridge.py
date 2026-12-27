@@ -1404,7 +1404,7 @@ def normalize_prompt(prompt: Any, images: Optional[list] = None):
                 text_parts.append(str(part.get("text") or part.get("content") or ""))
         prompt = "\n".join([p for p in text_parts if p])
 
-    return str(prompt or ""), []
+    return re.sub(r"^\s*/btw\s+", "", str(prompt or "")), []
 
 
 manager = AgentManager()
@@ -2361,6 +2361,15 @@ async def cancel_handler(request):
     return json_ok(manager.cancel(sid))
 
 
+async def intervene_handler(request):
+    text = (await read_json(request)).get("text")
+    if not isinstance(text, str) or not text.strip(): raise web.HTTPBadRequest()
+    agent = manager.get_session(request.match_info["sid"]).agent
+    if not agent or not agent.is_running: raise web.HTTPConflict()
+    agent.intervene = f'{agent.intervene}\n\n{text}' if agent.intervene else text
+    return json_ok({"ok": True})
+
+
 async def restore_handler(request):
     sid = request.match_info["sid"]
     return json_ok(await asyncio.to_thread(manager.restore_context, sid))
@@ -3019,6 +3028,7 @@ def create_app():
     app.router.add_get("/session/{sid}/plan", plan_handler)
     app.router.add_post("/session/{sid}/cancel", cancel_handler)
     app.router.add_post("/session/{sid}/restore", restore_handler)
+    app.router.add_post("/session/{sid}/intervene", intervene_handler)
     app.router.add_post("/session/{sid}/suggest", session_suggest_handler)
     app.router.add_post("/session/{sid}/model", session_model_handler)
     app.router.add_post("/path/open", path_open_handler)

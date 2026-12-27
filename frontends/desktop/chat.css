@@ -658,7 +658,7 @@
 /* Hide the host's mount-relative timers only while the replacement is present. */
 .chat-view-root:has(.ga-turn-stats) :is([data-slot="indicator-timer"], [data-slot="stream-indicator"][data-stall]),
 body:has(.ga-turn-stats) .ga-statusbar-group:last-child .ga-statusbar-item:has(.ga-statusbar-spinner) { display:none; }
-.chat-view-root .ga-suggest {
+.chat-view-root :is(.ga-suggest, .ga-btw) {
   color: var(--ui-text-secondary);
   background: transparent;
   border: none;
@@ -666,6 +666,9 @@ body:has(.ga-turn-stats) .ga-statusbar-group:last-child .ga-statusbar-item:has(.
   font: inherit;
   font-size: .75rem;
 }
+.chat-view-root .ga-btw { display:grid; place-items:center; padding:0; border-radius:50%; width:var(--composer-control-size); height:var(--composer-control-size); background:var(--ui-control-hover-background, var(--semi-color-fill-0, #8882)); }
+.chat-view-root .ga-btw:disabled { opacity:.45; cursor:default; }
+.chat-view-root .ga-btw:enabled:hover { color:var(--ui-accent); }
 .chat-view-root [data-slot="composer-toolbar"] { flex-wrap: wrap; gap: .25rem; }
 .chat-view-root [data-slot="composer-surface"] { --composer-control-size:1.5rem; --composer-input-min-height:2rem; padding-block:.3125rem; }
 .chat-view-root [data-slot="composer-rich-input"] { box-sizing:border-box; }

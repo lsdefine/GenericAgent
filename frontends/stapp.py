@@ -23,7 +23,6 @@ from agentmain import GenericAgent
 try:  # optional slash cmds; missing modules must not block main chat
     import chatapp_common  # monkey-patches GenericAgent: /continue /btw /review
     from continue_cmd import handle_frontend_command, reset_conversation, list_sessions, extract_ui_messages
-    from btw_cmd import handle_frontend_command as btw_handle_frontend
     from export_cmd import last_assistant_text, export_to_temp, wrap_for_clipboard
     _SLASH = True
 except ImportError:
@@ -369,17 +368,18 @@ _js_ime_fix = ("" if os.name == 'nt' else
 # Never put a prediction in the controlled textarea value until Tab. Keep dismissal
 # on the parent document across Streamlit iframe remounts and late predictions.
 _js_ghost = r"""
-((w, turn, text) => {
+((w, turn, text, running) => {
   const d = w.document, selector = 'textarea[data-testid=stChatInputTextArea]';
   const g = w.gaGhost ||= {};
   g.clear?.();
   const t = d.querySelector(selector);
-  if (!t || text === '' || g.dismissed === turn) return;
+  if (!t || (!running && (text === '' || g.dismissed === turn))) return;
   const original = t.placeholder;
   g.clear = () => {
     t.placeholder = original;
     t.oninput = t.oncompositionstart = t.onkeydown = g.clear = null;
   };
+  if (running) { t.placeholder = running; return; }
   const dismiss = () => { g.dismissed = turn; g.clear(); };
   if (t.value) return dismiss();
   t.oninput = t.oncompositionstart = dismiss;
@@ -392,11 +392,8 @@ _js_ghost = r"""
     t.dispatchEvent(new w.Event('input',{bubbles:true}));
   };
   t.placeholder = text === null ? 'Predicting...' : '⇥ Tab   ' + text;
-})(window.parent, %s, %s);
+})(window.parent, %s, %s, %s);
 """
-_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps('' if loop else hint).replace('<', r'\u003c'))
-_embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
-
 _stats = (getattr(st, 'bottom', None) or st._bottom).empty()  # private name before 1.62
 _typed = st.chat_input("any task?")
 _injected = None if _typed else st.session_state.pop('_inject_prompt', None)  # typed run: keep parked
@@ -404,6 +401,13 @@ if _injected is None and not _typed and idle and getattr(agent, '_hub_inbox', No
     try: _injected = agent._hub_inbox.pop(0)   # hub text enters the SAME entrance as typing
     except IndexError: pass                    # another tab won the pop
 prompt = _typed or _injected or (hint if loop else '')
+if prompt and re.match(r'^/btw(?:\s|$)', prompt.strip()):
+    prompt = prompt.strip()[4:].strip()
+    if prompt and agent.is_running:
+        agent.intervene = f'{agent.intervene}\n\n{prompt}' if agent.intervene else prompt
+        state.messages.append({'role': 'user', 'content': prompt})
+        with st.chat_message('user'): st.markdown(prompt)
+        prompt = ''
 if prompt:
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     cmd = prompt.strip()
@@ -442,14 +446,6 @@ if prompt:
         if history: st.session_state.messages[:] = history + tail
         else: st.session_state.messages.extend([{"role": "user", "content": cmd, "time": ts}] + tail)
         _reset_and_rerun()
-    if cmd.startswith("/btw"):
-        if not _SLASH: _slash_missing('btw_cmd')
-        answer = btw_handle_frontend(agent, cmd)  # sync; bypasses put_task → main agent.run() untouched
-        st.session_state.messages.extend([
-            {"role": "user", "content": prompt, "time": ts},
-            {"role": "assistant", "content": answer, "time": ts},
-        ])
-        st.rerun()  # keep the main task running
     if cmd.startswith("/export"):
         parts = cmd.split(maxsplit=1)
         sub = parts[1].strip() if len(parts) > 1 else ""
@@ -497,6 +493,11 @@ if prompt:
 
 # Paint the live bubble inside the fragment: external containers accumulate on old Streamlit.
 dq = task.queue if task else None
+_btw_hint = "输入新任务，或用 /btw 插话…" if LANG == 'zh' else "New task, or /btw to steer"
+_ghost_js = _js_ghost % (json.dumps(str(state.get('_turn', ''))), json.dumps('' if loop else hint).replace('<', r'\u003c'),
+                         json.dumps(_btw_hint if dq or agent.is_running else ''))
+_embed_html(f'<script>{_js_ime_fix};{_ghost_js}</script>', height=0)
+
 @st.fragment(run_every=timedelta(seconds=1 if (dq or agent.is_running or pending) else 5))
 def _tick():
     if task is not getattr(agent, '_ui_task', None) or (dq and not task.queue):

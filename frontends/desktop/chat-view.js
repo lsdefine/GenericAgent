@@ -7,12 +7,12 @@ export function chatLayout({ h, empty, body, composer }) {
 // Main chat only. Arrange the live controls here; keep the editor's ref and handlers.
 export function composerLayout(props) {
   const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
-  const { input, selector } = useSuggest(props);
+  const { input, selector, btw } = useComposerControls(props);
   const row = (name, ...children) => h('div', { key: name, 'data-slot': `composer-${name}` }, ...children);
   return [
     row('meta', status, h(TurnStats, { ...props, key: props.sid })),
     row('surface', files, popovers, row('input-row', input),
-      row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, submit))),
+      row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, btw, submit))),
   ];
 }
 
@@ -34,9 +34,9 @@ function TurnStats({ h, last, turnStartedAt, isGenerating, disabled, useState, u
   return h('span', { className: 'ga-turn-stats', title: [text, title].filter(Boolean).join('\n') }, text);
 }
 
-function useSuggest({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
+function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
                       draft, editorRef, isGenerating, disabled, input }) {
-  const { suggestMode: mode = 'off', suggestHint: hint = '', text } = draft.getState();
+  const { suggestMode: mode = 'off', suggestHint: hint = '', text, attachments, steering } = draft.getState();
   const dismiss = () => draft.setState({ suggestHint: '', dismissed: turn });
   async function request(query = '', next = mode) {
     const url = `/session/${sid ?? 'new'}/suggest${query}`;
@@ -69,14 +69,33 @@ function useSuggest({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
   const selector = h('select', { className: 'ga-suggest', 'aria-label': 'Suggest', title: 'Suggest', value: mode,
     onChange: change },
     h('option', { value: 'off' }, 'Suggest: Off'), h('option', { value: 'fast' }, 'Fast'), h('option', { value: 'full' }, 'Full'));
+  const value = text.trim(), message = value.replace(/^\/btw(?:\s+|$)/, '');
+  const canSteer = isGenerating && sid && message && !attachments.length && !disabled && !steering;
+  async function intervene() {
+    if (!canSteer) return;
+    draft.setState({ steering: true });
+    try {
+      await bridgeFetch(`/session/${sid}/intervene`, { method: 'POST', body: JSON.stringify({ text: message }) });
+      if (draft.getState().text === text) draft.setState({ text: '', html: '' });
+    } catch { window.alert('Message not sent. Draft kept.'); }
+    finally { draft.setState({ steering: false }); }
+  }
+  const btw = isGenerating && h('button', { type: 'button', className: 'ga-btw', disabled: !canSteer,
+    'aria-label': 'Send without stopping', title: attachments.length ? 'Text only' : 'Send without stopping · /btw', onClick: intervene },
+    h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+      h('path', { d: 'M5.5 14V3m-4 4 4-4 4 4M12.5 1v5M10 3.5h5', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round' })));
   function onKeyDown(e) {
+    if (e.key === 'Enter' && !e.shiftKey && message !== value && (isGenerating || !message)) {
+      e.preventDefault();
+      return intervene();
+    }
     if (!hint || e.shiftKey || editorRef.current.getText() || !['Tab', 'Escape'].includes(e.key)) return input.props.onKeyDown(e);
     e.preventDefault();
     if (e.key === 'Tab') editorRef.current.setText(hint);
     dismiss();
   }
   const placeholder = hint === null ? 'Predicting...' : hint ? `⇥ Tab   ${hint}` : input.props.placeholder;
-  return { selector, input: cloneElement(input, { placeholder, onKeyDown }) };
+  return { selector, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
 }
 
 export function assistantMessage({ h, isStreaming, parts, actions }) {

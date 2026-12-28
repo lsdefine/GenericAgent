@@ -194,7 +194,7 @@ class GenericAgent:
                     raw_query = f'Long user prompt saved to {task_file}. Read and execute.'
                 self.updated.set()
                 rquery = smart_format(raw_query.replace('\n', ' '), max_str_len=200)
-                self.history.append(f"[USER]: {rquery}")
+                self.history.append(f"[{'AUTO' if source in ('loop', 'reflect', 'controller', 'host') else 'USER'}]: {rquery}")
                 sys_prompt = get_system_prompt() + '\n'.join(self.extra_sys_prompts) + getattr(self.llmclient.backend, 'extra_sys_prompt', '')
                 if self.peer_hint: sys_prompt += f"\n[Peer] 用户提及其他会话/后台任务状态时: temp/model_responses/ (只找近期修改的文件尾部)\n"
                 handler = GenericAgentHandler(self, self.history, os.path.join(script_dir, 'temp'))

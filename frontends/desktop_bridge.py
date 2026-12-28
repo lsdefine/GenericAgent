@@ -1055,6 +1055,9 @@ class AgentManager:
             sess.active_turn_id = ""
             sess.status = "cancelled"
             sess.partial = None
+            if getattr(sess.agent, '_loop', None):
+                from frontends import suggest
+                suggest.set_loop(sess.agent)
             if sess.agent and hasattr(sess.agent, "abort"):
                 with contextlib.suppress(Exception):
                     sess.agent.abort()
@@ -1067,6 +1070,11 @@ class AgentManager:
             self._delete_session_file(sid)
             _purge_session_uploads(sid)
         return {"ok": True, "sessionId": sid}
+
+    def ensure_agent(self, sess):
+        if sess.agent is None:
+            if sess.pending_restore: self.restore_context(sess.id)
+            else: self.make_agent(sess)
 
     def submit_prompt(self, sid: str, prompt: Any, images: Optional[list] = None, display: Optional[str] = None, files_meta: Optional[list] = None, image_metas: Optional[list] = None) -> dict:
         prompt, image_ids = normalize_prompt(prompt, images)
@@ -1084,11 +1092,7 @@ class AgentManager:
                 self._sync_outputs(sess)
             if self._session_has_unfinished_work(sess):
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
-            if sess.agent is None and _e2e_control_token() is None:
-                if sess.pending_restore:
-                    self.restore_context(sid)
-                else:
-                    self.make_agent(sess)
+            if _e2e_control_token() is None: self.ensure_agent(sess)
             extra = {}
             if image_ids:
                 extra["image_ids"] = image_ids
@@ -2297,13 +2301,21 @@ async def restore_handler(request):
 
 async def session_suggest_handler(request):
     from frontends import suggest
-    sid, mode = request.match_info["sid"], request.query.get("mode")
-    sess = Session(id=sid) if sid == "new" else manager.get_session(sid)
-    agent = sess.agent or sess
-    if request.query.get("init") in ("fast", "full"): agent.suggest_mode = request.query["init"]
-    if mode in ("off", "fast", "full"): suggest.set_mode(agent, mode)
-    while (text := getattr(agent, "suggestion", "")) is None: await asyncio.sleep(.1)
-    return json_ok({"text": text, "mode": getattr(agent, "suggest_mode", "off")})
+    sid = request.match_info["sid"]
+    legacy = not request.can_read_body
+    cmd = request.query if legacy else await read_json(request)
+    with manager.mutation():
+        sess = Session(id=sid) if sid == 'new' else manager.get_session(sid)
+        if sid != 'new' and isinstance(cmd.get('loop'), str): manager.ensure_agent(sess)
+        agent = sess.agent or sess
+        if cmd.get('init') in ('fast', 'full'): agent.suggest_mode = cmd['init']
+        if 'mode' in cmd or 'loop' in cmd:
+            result = suggest.control(agent, cmd)
+            if 'error' in result: return json_ok(result, status=400)
+    while 'loop' not in cmd and getattr(agent, 'suggestion', '') is None: await asyncio.sleep(.1)
+    data = suggest.state(agent)
+    if legacy: return json_ok({'text': data['suggestion'], 'mode': data['suggest_mode']})
+    return json_ok(data)
 
 
 async def session_model_handler(request):

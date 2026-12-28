@@ -7,69 +7,89 @@ export function chatLayout({ h, empty, body, composer }) {
 // Main chat only. Arrange the live controls here; keep the editor's ref and handlers.
 export function composerLayout(props) {
   const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
-  const { input, selector, btw } = useComposerControls(props);
+  const { input, selector, loopButton, btw } = useComposerControls(props);
   const row = (name, ...children) => h('div', { key: name, 'data-slot': `composer-${name}` }, ...children);
   return [
     row('meta', status, h(TurnStats, { ...props, key: props.sid })),
     row('surface', files, popovers, row('input-row', input),
-      row('toolbar', row('toolbar-left', menu, skills, selector), row('toolbar-right', modelSelector, btw, submit))),
+      row('toolbar', row('toolbar-left', menu, skills, selector, loopButton), row('toolbar-right', modelSelector, btw, submit))),
   ];
 }
 
-function TurnStats({ h, last, turnStartedAt, isGenerating, disabled, useState, useEffect }) {
+function TurnStats({ h, draft, last, turnStartedAt, isGenerating, disabled, useState, useEffect }) {
+  const { loopPrompt, loopUntil } = draft.getState();
+  const until = !isGenerating && loopUntil;
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    if (!isGenerating) return;
+    if (!isGenerating && !until) return;
     setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [isGenerating]);
+  }, [isGenerating, until]);
   const start = last?.turn_started ? last.turn_started * 1000 : isGenerating && turnStartedAt;
-  const ms = start ? now - start : last?.executionMs;
+  const ms = until ? until * 1000 - now : start ? now - start : last?.executionMs;
   if (disabled || !Number.isFinite(ms) || (isGenerating && !start)) return null;
-  const secs = Math.max(0, Math.floor(ms / 1000));
+  const secs = Math.max(0, until ? Math.ceil(ms / 1000) : Math.floor(ms / 1000));
   const clock = [Math.floor(secs / 60), secs % 60].map(n => String(n).padStart(2, '0')).join(':');
   const [usage, title] = (isGenerating && !last?.turn_started ? null : last?.usageLabel) || [];
-  const text = `${isGenerating ? '' : '✓ '}${clock}${usage ? ` · ${usage}` : ''}`;
+  const text = until ? `⏳ ${clock} · ${loopPrompt}` : [isGenerating ? clock : `✓ ${clock}`, isGenerating && loopPrompt, usage].filter(Boolean).join(' · ');
   return h('span', { className: 'ga-turn-stats', title: [text, title].filter(Boolean).join('\n') }, text);
 }
 
 function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, turn,
-                      draft, editorRef, isGenerating, disabled, input }) {
-  const { suggestMode: mode = 'off', suggestHint: hint = '', text, attachments, steering } = draft.getState();
+                      draft, editorRef, isGenerating, disabled, input, onSend }) {
+  const { suggestMode: mode = 'off', suggestHint: hint = '', suggestNew, suggestRequest,
+    text, attachments, steering, sending, loop } = draft.getState();
   const dismiss = () => draft.setState({ suggestHint: '', dismissed: turn });
-  async function request(query = '', next = mode) {
-    const url = `/session/${sid ?? 'new'}/suggest${query}`;
-    const r = await bridgeFetch(url, { method: 'POST' }).catch(() => ({ text: '' }));
+  async function request(cmd = {}) {
+    draft.setState({ suggestRequest: cmd });
+    const url = `/session/${sid ?? 'new'}/suggest`;
+    const r = await bridgeFetch(url, { method: 'POST', body: JSON.stringify(cmd) }).catch(error => ({ error }));
     const d = draft.getState();
-    if ((d.suggestMode ?? 'off') !== next) return;
-    draft.setState({ suggestMode: r.mode ?? next, suggestHint: d.text || d.dismissed === turn ? '' : r.text });
+    if (d.suggestRequest !== cmd) return;
+    if (r.error && ('loop' in cmd || cmd.mode)) window.alert(`Suggest: ${r.error.message}`);
+    draft.setState({ suggestRequest: null, suggestMode: r.suggest_mode ?? d.suggestMode, loop: r.error ? d.loop : r.loop,
+      loopPrompt: r.error ? d.loopPrompt : r.loop_prompt, loopUntil: r.error ? d.loopUntil : r.loop_until,
+      suggestHint: r.loop || d.text || d.dismissed === turn ? '' : r.suggestion ?? '' });
+    if ('loop' in cmd && r.loop && r.suggestion === null) request();
+    if (!r.error && cmd.loop && !cmd.init && d.text === text) draft.setState({ text: '', html: '' });
   }
   useEffect(() => {
-    if (sid && draft.getState().suggestNew) { // Adopt the new draft without predicting twice.
-      if (draft.getState().suggestNew !== true) return;
-      draft.setState({ suggestNew: 'pending' });
-      request(`?init=${mode}`).finally(() => draft.setState({ suggestNew: false }));
-    } else if (sid && !disabled && !isGenerating) {
-      if (mode !== 'off' && turn && !hint && !text && draft.getState().dismissed !== turn)
-        draft.setState({ suggestHint: null });
-      request(); // Read only, including replies completed while another session was open.
-    }
-  }, [sid, turn, disabled, isGenerating]);
+    if (!sid || sending || disabled) return;
+    const { suggestNew: init, dismissed } = draft.getState();
+    if (init) draft.setState({ suggestNew: null });
+    else if (mode !== 'off' && !loop && turn && !hint && !text && dismissed !== turn)
+      draft.setState({ suggestHint: null });
+    const refresh = () => { if (!draft.getState().suggestRequest) request(); };
+    if (init) request(init); else refresh();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [sid, turn, disabled, isGenerating, sending, !!suggestNew]);
   useEffect(() => {
     if (isGenerating) draft.setState({ suggestHint: '', dismissed: undefined });
     else if (text) dismiss();
+    if (text && draft.getState().needGoal) draft.setState({ needGoal: false });
   }, [!!text, isGenerating]);
   function change(e) {
     const next = e.target.value, start = sid || next === 'full';
-    draft.setState({ suggestMode: next, suggestNew: !sid, dismissed: undefined,
+    draft.setState({ suggestMode: next, suggestRequest: null, suggestNew: !sid && { init: next }, dismissed: undefined,
       suggestHint: start && next !== 'off' && !isGenerating && !text ? null : '' });
-    if (start) request(`?mode=${next}`, next);
+    if (start) request({ mode: next });
   }
+  const starting = suggestRequest?.loop !== undefined;
   const selector = h('select', { className: 'ga-suggest', 'aria-label': 'Suggest', title: 'Suggest', value: mode,
-    onChange: change },
+    disabled: !!loop || starting, onChange: change },
     h('option', { value: 'off' }, 'Suggest: Off'), h('option', { value: 'fast' }, 'Fast'), h('option', { value: 'full' }, 'Full'));
   const value = text.trim(), message = value.replace(/^\/btw(?:\s+|$)/, '');
+  const loopButton = h('button', { type: 'button', className: 'ga-suggest', 'aria-pressed': !!loop,
+    disabled: starting || (!loop && (disabled || sending || steering || !!attachments.length)),
+    title: loop ? `Stop Loop · ${loop}` : attachments.length ? 'Text only' : 'Use draft as Loop goal · Leave blank to continue',
+    onClick: async () => {
+      if (sid) return request({ loop: loop ? null : value });
+      if (!value) { draft.setState({ needGoal: true }); return editorRef.current.focus(); }
+      await onSend(); // Adopt the goal along with the new draft's Suggest mode.
+      if (!draft.getState().text) draft.setState({ suggestNew: { init: mode, loop: value } });
+    } }, loop ? '■ Looping' : '⟳ Loop');
   const canSteer = isGenerating && sid && message && !attachments.length && !disabled && !steering;
   async function intervene() {
     if (!canSteer) return;
@@ -94,8 +114,8 @@ function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, tur
     if (e.key === 'Tab') editorRef.current.setText(hint);
     dismiss();
   }
-  const placeholder = hint === null ? 'Predicting...' : hint ? `⇥ Tab   ${hint}` : input.props.placeholder;
-  return { selector, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
+  const placeholder = loop ? `⟳ ${loop}` : !sid && draft.getState().needGoal ? '输入目标后再点 Loop' : hint === null ? 'Predicting...' : hint ? `⇥ Tab   ${hint}` : input.props.placeholder;
+  return { selector, loopButton, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
 }
 
 export function assistantMessage({ h, isStreaming, parts, actions }) {

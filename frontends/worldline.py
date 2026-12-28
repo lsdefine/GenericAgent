@@ -741,7 +741,7 @@ class RewindStore:
             role = m.get("role")
             if role == "user":
                 q = cls._msg_user_text(m).strip()   # tool_result 轮 → ""(非提问,不计)
-                if q:
+                if q and q != '[ERROR] Incomplete response. Regenerate and tooluse.':
                     out.append(f"[USER]: {q}")
             elif role == "assistant":
                 s = cls._summary_of(m)

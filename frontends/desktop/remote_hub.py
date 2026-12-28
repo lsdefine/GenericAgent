@@ -158,8 +158,9 @@ class RemoteDirectory:
             if type(no) is not int or no < 0: raise web.HTTPBadRequest()
             payload = {'no':no}
         elif op == 'suggest':
-            if body.get('mode') not in ('off', 'fast', 'full'): raise web.HTTPBadRequest()
-            payload = {'mode':body['mode']}
+            if 'loop' in body: payload = {'loop':body['loop']}
+            elif body.get('mode') in ('off', 'fast', 'full'): payload = {'mode':body['mode']}
+            else: raise web.HTTPBadRequest()
         elif op != 'abort': raise web.HTTPNotFound()
         row = (await self.inventory()).get(name)
         if row is None: return web.json_response({'error':'offline'}, status=409)

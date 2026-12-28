@@ -658,6 +658,9 @@
 /* Hide the host's mount-relative timers only while the replacement is present. */
 .chat-view-root:has(.ga-turn-stats) :is([data-slot="indicator-timer"], [data-slot="stream-indicator"][data-stall]),
 body:has(.ga-turn-stats) .ga-statusbar-group:last-child .ga-statusbar-item:has(.ga-statusbar-spinner) { display:none; }
+[data-slot="composer-rich-input"][data-placeholder^="⟳ "]:empty::before {display:block;color:#16a34a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+textarea[placeholder^="⟳ "]::placeholder {color:#16a34a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-view-root button.ga-suggest[aria-pressed=true] { color:var(--semi-color-success,#16a34a); background:#16a34a18; border-radius:.375rem; }
 .chat-view-root :is(.ga-suggest, .ga-btw) {
   color: var(--ui-text-secondary);
   background: transparent;

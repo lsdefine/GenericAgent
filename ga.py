@@ -567,7 +567,7 @@ class GenericAgentHandler(BaseHandler):
                 if FALLBACK in last: parts.append(f'[Agent]（{cnt} turns）')
                 else: parts.append(f'{last}（{cnt} turns）')
         for line in lines:
-            if line.startswith('[USER]'):
+            if line.startswith(('[USER]', '[AUTO]')):
                 flush(); parts.append(line); cnt = 0; last = ''
             else: cnt += 1; last = line
         flush()

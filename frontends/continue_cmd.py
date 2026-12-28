@@ -166,7 +166,7 @@ def _derive_hist_info(history):
         if role == 'user':
             if _is_tool_result(m): continue            # tool_result 轮不是提问
             t = strip_project_mode(_all_text(m)).strip()
-            if t and not t.startswith(_INJECT_MARKERS):
+            if t and not t.startswith(_INJECT_MARKERS) and t != '[ERROR] Incomplete response. Regenerate and tooluse.':
                 out.append(f'[USER]: {t}')
         elif role == 'assistant':
             txt = re.sub(r'```.*?```|<thinking>.*?</thinking>', '', _all_text(m), flags=re.DOTALL)

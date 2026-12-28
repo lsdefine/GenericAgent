@@ -44,9 +44,13 @@ body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--fg);
 #send:hover:not(:disabled){background:#2a62d0}
 #composer button:disabled,#box:disabled{opacity:.5;cursor:not-allowed}
 #suggest{margin-bottom:6px}
+#box[placeholder^="⟳ "]::placeholder{color:#16a34a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#composer #loop{padding:3px 8px;font-size:12px;background:transparent;color:var(--dim);border:none}
+#composer #loop[aria-pressed=true]{background:#16a34a18;color:#168749}
 #composer #hint{padding:3px 8px;border:none;background:none;color:var(--dim);text-align:left;max-width:100%}
 #tip{min-height:16px;margin-top:5px;font-size:12px;color:var(--dim)}
 #tip.err{color:#c0392b}
+#progress{color:var(--dim);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #main>.hd{font-size:18px;margin-bottom:18px;padding-bottom:12px;
           border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
 #main>.hd .ttl{flex:1} #main>.hd .llm{font-size:12px;max-width:180px}
@@ -87,7 +91,9 @@ body{margin:0;height:100vh;display:flex;background:var(--bg);color:var(--fg);
   <div id="main"><div class="empty">← 选择一个会话</div></div>
   <div id="composer">
     <select id="suggest" aria-label="Suggest" hidden><option value="off">Suggest: Off</option><option value="fast">Fast</option><option value="full">Full</option></select>
+    <button id="loop" hidden></button>
     <button id="hint" hidden></button>
+    <div id="progress"></div>
     <div class="row">
       <textarea id="box" rows="1" placeholder="先选择一个会话…　Enter 发送 / Shift+Enter 换行" disabled></textarea>
       <button id="send" disabled onclick="send()">发送</button>
@@ -130,7 +136,7 @@ async function loadPeers(){
 function open_(name){
   cur = name;
   sig = null;                                     // new session: full skeleton once
-  enable(true); say(''); suggest.hidden = hint.hidden = true;
+  enable(true); say(''); progress.textContent = progress.title = ''; loop.hidden = suggest.hidden = hint.hidden = true;
   document.querySelectorAll('.peer').forEach(e => e.classList.toggle('on', e.dataset.name === name));
   $('#main').innerHTML = '<div class="empty">加载中…</div>';
   return sync(true);
@@ -152,7 +158,15 @@ async function sync(first){
   if (name !== cur) return;                       // user switched while in flight
   suggest.hidden = !r.suggest_mode;
   suggest.value = r.suggest_mode || 'off';
-  const text = suggest.hidden || r.run || suggest.value === 'off' ? '' : r.suggestion;
+  loop.hidden = suggest.hidden || !('loop' in r);
+  suggest.disabled = !!r.loop;
+  const phase = r.loop_until ? `⏳ ${Math.max(0, Math.ceil(r.loop_until - Date.now()/1000))}s` : '● 执行中';
+  progress.textContent = progress.title = r.loop_prompt ? `${phase} · ${r.loop_prompt}` : '';
+  box.placeholder = r.loop ? `⟳ ${r.loop}` : 'Enter 发送 / Shift+Enter 换行';
+  loop.ariaPressed = String(!!r.loop);
+  loop.title = r.loop ? `停止 Loop · ${r.loop}` : '以输入内容启动 Loop，留空沿用当前目标';
+  loop.textContent = r.loop ? '■ Looping' : '⟳ Loop';
+  const text = r.loop || suggest.hidden || r.run || suggest.value === 'off' ? '' : r.suggestion;
   if (hint._text !== text || sig !== r.sig){
     hint._text = text; hint.disabled = text === null;
     hint.textContent = hint.disabled ? 'Predicting...' : `⇥ Tab   ${text}`;
@@ -260,17 +274,24 @@ function llmSel(sel, name, llm){
 }
 
 // ---- composer: send a task / abort the running one (both are idempotent-safe) ----
-const box = $('#box'), tip = $('#tip'), suggest = $('#suggest'), hint = $('#hint');
-suggest.onchange = async () => {
-  const r = await post('suggest', {mode: suggest.value});
+const box = $('#box'), tip = $('#tip'), progress = $('#progress'), suggest = $('#suggest'), hint = $('#hint'), loop = $('#loop');
+suggest.onchange = () => control({mode: suggest.value});
+loop.onclick = () => control({loop: loop.ariaPressed === 'true' ? null : box.value.trim()});
+async function control(cmd){
+  const name = cur, draft = box.value;
+  loop.disabled = true;
+  const r = await post('suggest', cmd);
+  loop.disabled = false;
+  if (name !== cur) return;
   if (r.error) say(r.error, true);
+  else if (cmd.loop && box.value === draft) { box.value = ''; box.dispatchEvent(new Event('input')); }
   sync(false);
-};
+}
 hint.onclick = () => { box.value = hint._text; box.dispatchEvent(new Event('input')); box.focus(); };
 
 function say(t, err){ tip.textContent = t || ''; tip.classList.toggle('err', !!err); }
 function enable(on){ for (const e of [box, $('#send'), $('#stop')]) e.disabled = !on;
-                     box.placeholder = on ? 'Enter 发送 / Shift+Enter 换行' : '先选择一个会话…'; }
+                     box.placeholder = on ? '' : '先选择一个会话…'; }
 
 async function post(path, body){                  // -> {ok} | {error, code}
   try {

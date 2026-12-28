@@ -18,5 +18,3 @@ shadow_model.MODEL = ''               # 不再启动新请求
 退出可能中断未完成请求，慢请求可能重叠；llmcore 的全局统计与调试输出仍共享。
 网络重试沿用 llmcore，后台未捕获异常使用 Python 默认线程异常输出。
 日志可能含敏感任务内容，按原会话日志管理。
-
-离线测试：`python -m unittest discover -s tests -p 'test_shadow_model.py' -v`

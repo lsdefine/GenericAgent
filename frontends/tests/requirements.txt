@@ -1,9 +1,0 @@
-pytest
-aiohttp>=3.9
-requests>=2.28
-psutil
-fastapi
-httpx2>=2
-uvicorn
-websockets
-pydantic

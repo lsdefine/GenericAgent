@@ -1,19 +1,10 @@
 # [Global Memory Insight]
-需要时read L2 或 ls ../memory/ 查L3
-L0(META-SOP): memory_management_sop
 L2: 现空
-L3: memory_cleanup_sop(记忆整理) | ui_detect.py | ocr_utils.py | subagent | web_setup_sop
-| procmem_scanner | keychain | ljqCtrl_sop+.py | tmwebdriver_sop | autonomous_operation_sop | scheduled_task_sop | vision_sop | adb_ui.py | project_mode_sop
-L4: L4_raw_sessions/ 历史会话
-
-浏览器特殊操作: tmwebdriver_sop(文件上传/图搜/PDF blob/物理坐标/HttpOnly Cookie/autofill突破/跨域iframe/CDP/跨tab)
-键鼠: ljqCtrl_sop(禁pyautogui/先activate)
-UI操作/截图/视觉: computer_use.md | vision_sop | 窗口截图必用ljqCtrl
-定时:scheduled_task_sop | 自主:autonomous_operation_sop | watchdog/反射:agentmain --reflect
-手机:adb_ui.py
-
+L3: ui_detect.py ocr_utils.py web_setup_sop procmem_scanner keychain
+键鼠: ljqCtrl_sop(禁pyautogui/先activate) | 视觉: vision_sop | 窗口截图必用ljqCtrl
+自主:autonomous_operation_sop | 手机:adb_ui.py
 [RULES]
-1. 搜索先行: 搜文件名禁长时间递归, 网络搜索一定优先使用web工具的google, 优先看cwd，禁猜路径
+1. 搜索先行: 先看cwd，禁猜路径；搜文件名优先用索引(Windows: es, macOS: mdfind, Linux: locate)，不可用时限定目录搜索；网络搜索优先用web工具搜Google
 2. 交叉验证: 禁信摘要, 数值进详情页核实
 3. 编码安全: 禁PS cat/type用file_read; 改前必读; memory模块直接import(已在PATH,禁加虚假前缀)
 4. 闭环: 物理模拟后确认; 3次失败请求干预

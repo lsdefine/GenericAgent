@@ -1,19 +1,10 @@
 # [Global Memory Insight]
-Read L2 or ls ../memory/ for L3 when needed
-L0(META-SOP): memory_management_sop
-L2: currently empty
-L3: memory_cleanup_sop(memory cleanup) | ui_detect.py | ocr_utils.py | subagent | web_setup_sop
-| procmem_scanner | keychain | ljqCtrl_sop+.py | tmwebdriver_sop | autonomous_operation_sop | scheduled_task_sop | vision_sop | adb_ui.py | project_mode_sop
-L4: L4_raw_sessions/ historical sessions
-
-Browser special ops: tmwebdriver_sop(file upload/image search/PDF blob/physical coords/HttpOnly Cookie/autofill bypass/cross-origin iframe/CDP/cross-tab)
-Keyboard/Mouse: ljqCtrl_sop(no pyautogui/activate first)
-UI/Screenshot/Vision: computer_use.md | vision_sop | window screenshot use ljqCtrl
-Scheduling: scheduled_task_sop | Autonomous: autonomous_operation_sop | watchdog/reflect: agentmain --reflect
-Mobile: adb_ui.py
-
+L2: empty
+L3: ui_detect.py ocr_utils.py web_setup_sop procmem_scanner keychain
+Keyboard/Mouse: ljqCtrl_sop(no pyautogui/activate first) | Vision: vision_sop | window screenshot use ljqCtrl
+Autonomous: autonomous_operation_sop | Mobile: adb_ui.py
 [RULES]
-1. Search first: no huge PS recursion/no dir traversal for file search, prefer Google for web search, check cwd first, no guessing paths
+1. Search first: check cwd, never guess paths. Prefer indexed filename search (Windows: es, macOS: mdfind, Linux: locate); otherwise search only relevant directories. Prefer Google via web tools.
 2. Cross-verify: never trust summaries, verify numbers on detail pages
 3. Encoding safety: use file_read not PS cat/type; read before modify; import memory modules directly (already in PATH, no fake prefixes)
 4. Close the loop: confirm after physical simulation; request intervention after 3 failures

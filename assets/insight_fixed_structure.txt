@@ -1,6 +1,9 @@
-Facts(L2): ../memory/global_mem.txt | GA CodeRoot: ../ | SOPs(L3): ../memory/*.md or *.py | META-SOP(L0): ../memory/memory_management_sop.md
-L1 Insight是极简索引，L2/L3变更时同步L1，索引必须极简。写记忆前先读META-SOP(L0)。
-
+L0(META):memory_management_sop
+L1:极简索引，随L2/L3同步
+L2:global_mem.txt | L3:*.md *.py memory_cleanup_sop | L4:L4_raw_sessions/
+[Built-in] self_wake_sop scheduled_task_sop subagent project_mode_sop computer_use.md ga_live_sop
+事件:agentmain --reflect | 非基础浏览器操作:tmwebdriver_sop
+CodeRoot:../ | 跨会话/远程:frontends/hub.py | 近期会话:model_responses/
 [CONSTITUTION]
 1. 改自身源码先请示；./内可自主实验，允许装包和portable工具
 2. 决策前查记忆，有SOP/utils必用；多次失败回看SOP；未查证不断言

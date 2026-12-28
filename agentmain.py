@@ -171,6 +171,7 @@ class GenericAgent:
             if isinstance(task, str): break
             raw_query, source, display_queue = task["query"], task["source"], task["output"]
             full_resp = ""; last_pos = 0; curr_turn = 0; turn_resps = []
+            record = None
             try:
                 with self._model_lock:
                     self.load_llm_sessions()
@@ -181,7 +182,8 @@ class GenericAgent:
                     task_file = os.path.join(script_dir, 'temp', f'user_prompt_{os.getpid()}_{time.time_ns()}.md')
                     with open(task_file, 'w', encoding='utf-8') as f: f.write(raw_query)
                     raw_query = f'Long user prompt saved to {task_file}. Read and execute.'
-                self.all_outputs.append({"input": raw_query, "outputs": turn_resps})
+                record = {"input": raw_query, "outputs": turn_resps, "source": source, "done": False}
+                self.all_outputs.append(record)
                 if len(self.all_outputs) > 10000: self.all_outputs = self.all_outputs[-5000:]
                 rquery = smart_format(raw_query.replace('\n', ' '), max_str_len=200)
                 self.history.append(f"[USER]: {rquery}")
@@ -219,11 +221,13 @@ class GenericAgent:
                 if self.inc_out and last_pos < len(full_resp):
                     display_queue.put({'next': full_resp[last_pos:], 'source': source,
                                     'turn': curr_turn, 'outputs': turn_resps[-2:]})
+                record["done"] = True
                 display_queue.put({'done': full_resp, 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
                 self.history = handler.history_info
             except Exception as e:
-                print(f"Backend Error: {format_error(e)}")
-                display_queue.put({'done': full_resp + f'\n```\n{format_error(e)}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
+                print("Backend Error:", error := format_error(e))
+                if record is not None: record.update(error=error, done=True)
+                display_queue.put({'done': full_resp + f'\n```\n{error}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
             finally:
                 if self.stop_sig: print('User aborted the task.')
                 if self.handler is not None: self.handler.code_stop_signal.append(1)

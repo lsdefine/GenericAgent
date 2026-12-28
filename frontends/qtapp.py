@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import (
     Qt, QTimer, QPoint, QPointF, QByteArray, QSize,
-    Signal, QMetaObject, Q_ARG, QObject, QDateTime, QEvent,
+    QDateTime, QEvent,
 )
 from PySide6.QtGui import (
     QPainter, QColor, QLinearGradient, QRadialGradient,
@@ -29,7 +29,7 @@ from PySide6.QtGui import (
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from agentmain import GeneraticAgent
-from chatapp_common import FILE_HINT, HELP_TEXT, clean_reply, build_done_text, format_restore
+from chatapp_common import FILE_HINT, HELP_TEXT, format_restore
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -523,16 +523,6 @@ class _Separator(QFrame):
         super().__init__(parent)
         self.setFixedHeight(1)
         self.setStyleSheet(f"background: {C['border'].name()};")
-
-
-class _Badge(QLabel):
-    def __init__(self, text: str, parent=None):
-        super().__init__(text, parent)
-        self.setStyleSheet(
-            "QLabel { background: rgba(63,63,70,0.9); color: #a1a1aa;"
-            " border: 1px solid #3f3f46; border-radius: 9px;"
-            " padding: 1px 8px; font-size: 11px; }"
-        )
 
 
 class _StreamingBadge(QLabel):

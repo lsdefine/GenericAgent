@@ -40,7 +40,7 @@ WS API (state sync):
 """
 from __future__ import annotations
 
-import asyncio, atexit, contextlib, copy, importlib, json, os, re, shutil, subprocess, sys
+import asyncio, atexit, contextlib, importlib, json, os, re, shutil, subprocess, sys
 from collections import Counter, deque
 import threading, time, uuid
 from dataclasses import dataclass, field
@@ -305,14 +305,6 @@ def _is_desktop_session_id(session_id: Any) -> bool:
     )
 
 
-def _load_plan_baseline(item: dict, msgs: list) -> int:
-    """Persisted per-session baseline (tuiapp_v2: set on /continue, not on preset text)."""
-    base = int(item.get("plan_scan_baseline", 0) or 0)
-    if base >= len(msgs):
-        return 0
-    return max(0, base)
-
-
 def _sanitize_desktop_plan_path(session_id: str, plan_path: str) -> str:
     """Keep only real plan-mode paths; never invent a placeholder path on load."""
     import plan_state
@@ -512,65 +504,6 @@ class AgentManager:
         except Exception as e:
             bridge_print(f"[bridge] migrate sessions failed: {e}")
 
-
-    def import_sessions(self, source_dir: str) -> dict:
-        """把 source 的桌面会话合并进当前列表(按 id 去重)。
-
-        兼容两种源格式:新版 temp/desktop_sessions/<id>.json,以及旧版单文件
-        temp/desktop_sessions.json(含已退休的 .migrated)。只落盘新增的会话。
-        """
-        src = Path(source_dir).expanduser().resolve()
-        items: List[dict] = []
-        found = False
-
-        # New per-session format.
-        src_dir = src / "temp" / "desktop_sessions"
-        if src_dir.is_dir():
-            for f in src_dir.glob("*.json"):
-                try:
-                    items.append(json.loads(f.read_text(encoding="utf-8")))
-                    found = True
-                except Exception:
-                    continue
-
-        # Legacy monolithic format (live or already retired).
-        for legacy in (src / "temp" / "desktop_sessions.json",
-                       src / "temp" / "desktop_sessions.json.migrated"):
-            if legacy.is_file():
-                found = True
-                try:
-                    arr = json.loads(legacy.read_text(encoding="utf-8"))
-                    if isinstance(arr, list):
-                        items.extend(x for x in arr if isinstance(x, dict))
-                except Exception:
-                    continue
-
-        if not found:
-            return {"sessionsAdded": 0, "sessionsSkipped": 0, "sessionsFileFound": False}
-
-        added = 0
-        skipped = 0
-        new_sessions: List["Session"] = []
-        with self.mutation():
-            for item in items:
-                sid = item.get("id")
-                if not _is_desktop_session_id(sid) or sid in self.sessions:
-                    skipped += 1
-                    continue
-                try:
-                    sess = self._session_from_item(item)
-                except ValueError:
-                    skipped += 1
-                    continue
-                if sess is None:
-                    skipped += 1
-                    continue
-                self.sessions[sid] = sess
-                new_sessions.append(sess)
-                added += 1
-            for sess in new_sessions:
-                self._persist_session(sess)
-        return {"sessionsAdded": added, "sessionsSkipped": skipped, "sessionsFileFound": True}
 
     def _mykey_file(self) -> Path:
         p = Path(self.ga_root) / "mykey.py"
@@ -1497,17 +1430,6 @@ class ServiceManager:
                 result["warning"] = (line[:300], key)
         return result
 
-    def _log_tail(self, sid: str, n: int = 3) -> str:
-        """Legacy: return last fatal error line for lastError field."""
-        scan = self._scan_errors(sid, n=20)
-        if scan["fatal"]:
-            return scan["fatal"][0]
-        buf = self.buffers.get(sid)
-        if not buf:
-            return ""
-        lines = [ln.strip() for ln in list(buf)[-n:] if ln.strip()]
-        return lines[-1][:300] if lines else ""
-
     def _state(self, sid: str, *, err: str = "") -> dict:
         proc = self.procs.get(sid)
         svc = self._catalog.get(sid, {})
@@ -1576,10 +1498,6 @@ class ServiceManager:
             "lastWarning": last_warning,
             "warningKey": warning_key,
         }
-
-    def list_state(self) -> List[dict]:
-        with self.lock:
-            return [self._state(sid) for sid in sorted(self._im_catalog)]
 
     def running_managed_ids(self) -> List[str]:
         with self.lock:
@@ -2566,11 +2484,6 @@ async def mykey_save_handler(request):
     except Exception as e:
         return json_ok({"ok": False, "error": str(e)}, status=400)
     return json_ok({"ok": True, "path": str(manager._mykey_file()), "profiles": profiles})
-
-
-def _import_memory_from(source_dir: str, ga_root: str) -> dict:
-    """Compatibility wrapper for the transactional Desktop data import."""
-    return merge_data_files(source_dir, ga_root)
 
 
 async def _run_worker_to_completion(function, *args):

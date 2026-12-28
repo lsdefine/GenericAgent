@@ -219,12 +219,6 @@ def _iter_ledger_unlocked():
         return
 
 
-def read_ledger() -> list[dict]:
-    """Read all valid lines from the ledger. Skips corrupted lines."""
-    with _ledger_lock:
-        return list(_iter_ledger_unlocked())
-
-
 def _aggregate_sessions(entries) -> dict[str, dict]:
     sessions: dict[str, dict] = {}
     for e in entries:

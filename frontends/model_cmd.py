@@ -1,6 +1,6 @@
 """/model 命令的 agent 无关逻辑: 拉模型列表 + 运行时改 model。
 被 tuiapp_v2 import; 不 patch 任何类, 不依赖 llmcore。"""
-from typing import Optional, List, Tuple
+from typing import Optional, List
 
 import requests
 
@@ -15,14 +15,6 @@ def _resolve(agent, sub: Optional[int] = None):
     if _is_mixin(b):
         return b._sessions[b._cur_idx if sub is None else sub], b
     return b, None
-
-
-def list_subsessions(agent) -> Optional[List[Tuple[int, str, bool]]]:
-    """mixin 渠道 → [(idx, name, is_current)]; 普通渠道 → None。"""
-    b = agent.llmclient.backend
-    if not _is_mixin(b):
-        return None
-    return [(i, s.name, i == b._cur_idx) for i, s in enumerate(b._sessions)]
 
 
 def current_model(agent, sub: Optional[int] = None) -> str:

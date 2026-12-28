@@ -47,14 +47,6 @@ def metadata(item):
             'has_content': bool(item.get('has_content') or users or item.get('llm_history') or refs)}
 
 
-def legacy_anchors(item):
-    """Old Desktop versions could create multiple MR files after restarts."""
-    return [{'name': '', 'started_at': _stamp(m.get('ts'), _stamp(item.get('created_at'))),
-             'first_message': preview(m.get('content'))}
-            for m in item.get('messages', [])
-            if isinstance(m, dict) and m.get('role') == 'user' and preview(m.get('content'))]
-
-
 def _first_time(text):
     m = _HEADER.search(text)
     if m:
@@ -150,10 +142,10 @@ def replay(text):
     return messages, None
 
 
-def load(root, item, anchors=None):
+def load(root, item):
     """Return replay and small updated index, or None when every source is gone."""
     meta = metadata(item)
-    refs = meta['log_refs'] or anchors or [
+    refs = meta['log_refs'] or [
         {'name': '', 'started_at': meta['first_message_at'], 'first_message': meta['first_message']}]
     messages, history, found, seen = [], [], [], set()
     semantic = False

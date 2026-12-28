@@ -29,23 +29,6 @@ def _pairs(content):
             pairs.append((pending, body.strip())); pending = None
     return pairs
 
-def _first_user(pairs):
-    for p, _ in pairs:
-        try: msg = json.loads(p)
-        except Exception: continue
-        if not isinstance(msg, dict): continue
-        for blk in msg.get('content', []) or []:
-            if isinstance(blk, dict) and blk.get('type') == 'text':
-                t = strip_project_mode(blk.get('text') or '').strip()
-                if t and '<history>' not in t and not t.startswith('### [WORKING MEMORY]'):
-                    return t
-    for p, _ in pairs[:1]:
-        for line in p.splitlines():
-            s = line.strip()
-            if s and not s.startswith('###'): return s
-    return ''
-
-
 def _last_user(text):
     """Last real user prompt. Scans `=== Prompt ===` blocks directly (no
     Prompt/Response pairing, so response-less/aborted sessions still preview),
@@ -59,50 +42,6 @@ def _last_user(text):
                 return t
     return ''
 
-
-def _last_summary(pairs):
-    for _, response_body in reversed(pairs):
-        try:
-            blocks = ast.literal_eval(response_body)
-        except Exception:
-            continue
-        if not isinstance(blocks, list):
-            continue
-        text_parts = []
-        for block in blocks:
-            if isinstance(block, dict) and block.get('type') == 'text':
-                text = block.get('text', '')
-                if isinstance(text, str) and text:
-                    text_parts.append(text)
-        match = _SUMMARY_RE.search('\n'.join(text_parts))
-        if match:
-            summary = match.group(1).strip()
-            if summary:
-                return summary
-    return ''
-
-
-def _preview_text(pairs):
-    return _last_summary(pairs) or _first_user(pairs)
-
-def _recent_context(my_pid, n=5):
-    """扫描最近 n 个 model_response 文件（排除自身），提取 lastQ / lastA。"""
-    out = []
-    for f in sorted(glob.glob(_LOG_GLOB), key=os.path.getmtime, reverse=True):
-        m = re.search(r'model_responses_(\d+)', os.path.basename(f))
-        if not m or m.group(1) == str(my_pid): continue
-        try: c = open(f, encoding='utf-8', errors='ignore').read()
-        except Exception: continue
-        q = s = ""
-        for hm in re.finditer(r'<history>(.*?)</history>', c, re.DOTALL):
-            u = re.search(r'\[USER\]:\s*(.+?)(?:\\n|<)', hm.group(1))
-            if u: q = u.group(1)
-        sm = _SUMMARY_RE.search(c)
-        if sm: s = sm.group(1).strip()
-        q, s = q[:60].strip(), s[:60].replace('\n', ' ').strip()
-        out.append(f'· {m.group(1)} | lastQ: {q or "-"} | lastA: {s or "-"}')
-        if len(out) >= n: break
-    return ('[RecentContext] 近期并行会话（非当前）:\n' + '\n'.join(out) + '\n[/RecentContext]') if out else ""
 
 def _parse_native_history(pairs):
     history = []
@@ -206,33 +145,6 @@ def file_contains_all(path, terms, max_bytes=_GREP_WIN):
         if t and t.encode('utf-8', errors='ignore') not in hay:
             return False
     return True
-
-
-def search_sessions(query, sessions, max_bytes=_GREP_WIN):
-    """Filter `sessions` ([(path, mtime, preview, n), ...]) by content grep.
-
-    `query` is whitespace-split into AND terms (case-insensitive). Each
-    session is kept iff its path/preview already match OR the first
-    `max_bytes` of its file contain every term. Order is preserved.
-    Empty/whitespace query returns the list as-is.
-    """
-    q = (query or '').strip().lower()
-    if not q:
-        return list(sessions or [])
-    terms = [t for t in q.split() if t]
-    if not terms:
-        return list(sessions or [])
-    out = []
-    for item in sessions or []:
-        path = item[0] if len(item) > 0 else ''
-        preview = item[2] if len(item) > 2 else ''
-        meta = (os.path.basename(path) + '\n' + (preview or '')).lower()
-        if all(t in meta for t in terms):
-            out.append(item)
-            continue
-        if file_contains_all(path, terms, max_bytes=max_bytes):
-            out.append(item)
-    return out
 
 
 def _preview_from_file(path):

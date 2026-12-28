@@ -22,9 +22,7 @@ for _p in (_proj_root, _front_dir):
         sys.path.insert(0, _p)
 
 from agentmain import GeneraticAgent
-from dataclasses import dataclass
 from dataclasses import dataclass, field
-from functools import lru_cache
 from io import StringIO
 from rich.cells import cell_len
 from rich.console import Console
@@ -1133,16 +1131,9 @@ _ANSI_MODE_SET_RE = re.compile(r'\x1b[=>][0-9]*')
 # Keep SGR (color) codes, strip everything else
 _ANSI_SGR_RE = re.compile(r'\x1b\[[0-9;]*m')
 
-# agent_loop.py emits `**LLM Running (Turn N) ...**` by default but switches
-# to the short `**Turn N ...**` when `handler.parent.task_dir` is set
-# (agent_loop.py:52).  TUI v3 sets task_dir (for `_stop` signal + `!cmd`
-# shell history via `_intervene`), so we must match both forms.
-_TURN_MARKER_RE = re.compile(r'\*\*(?:LLM Running \()?Turn (\d+)\)?[^\n]*?\*\*')
 _META_TAG_RE = re.compile(r'<(?:thinking|summary|tool_use|file_content)>.*?</(?:thinking|summary|tool_use|file_content)>', re.DOTALL)
 _TOOL_USE_BLOCK_RE = re.compile(r'```json\s*\{[^}]*"tool_name"[^}]*\}\s*```', re.DOTALL)
 _TOOL_USE_TAG_RE = re.compile(r'<tool_use>\s*\{.*?"tool_name"\s*:\s*"([^"]+)".*?\}\s*</tool_use>', re.DOTALL)
-_SUMMARY_RE = re.compile(r'<summary>\s*(.*?)\s*</summary>', re.DOTALL)
-_QUAD_BACKTICK_RE = re.compile(r'(`{4,})')
 _ASK_USER_RE = re.compile(r'"tool_name"\s*:\s*"ask_user".*?"question"\s*:\s*"([^"]*)"', re.DOTALL)
 
 # v2 fold_turns helpers (tuiapp_v2.py:240-267).  4-fence stash keeps a tool
@@ -1150,20 +1141,10 @@ _ASK_USER_RE = re.compile(r'"tool_name"\s*:\s*"ask_user".*?"question"\s*:\s*"([^
 # `<summary>` regex uses a negative lookahead so two adjacent summaries don't
 # merge; the title cleaner strips fenced code + thinking before extraction.
 _FENCE4_STASH_RE = re.compile(r'^`{4,}.*?^`{4,}\n?', re.DOTALL | re.MULTILINE)
-# Same as _TURN_MARKER_RE but capturing the WHOLE match for str.split() to
-# keep the marker as a separator token in the result list.
 _TURN_SPLIT_FOLD_RE = re.compile(r'(\*\*(?:LLM Running \()?Turn \d+\)? \.\.\.\*\*)')
 _SUMMARY_PERTURN_RE = re.compile(r'<summary>\s*((?:(?!<summary>).)*?)\s*</summary>', re.DOTALL)
 _TITLE_CLEAN_RE = re.compile(r'`{3,}.*?`{3,}|<thinking>.*?</thinking>', re.DOTALL)
 _TITLE_ARGS_TAIL_RE = re.compile(r',?\s*args:.*$')
-
-
-@dataclass
-class FoldSegment:
-    title: str
-    body: str
-    turn: int
-    is_last: bool = False
 
 
 @dataclass
@@ -1209,39 +1190,6 @@ def strip_meta_tags(text: str) -> str:
     text = _TOOL_USE_BLOCK_RE.sub('', text)
     text = _render_checkboxes(text)
     return re.sub(r'\n{3,}', '\n\n', text).strip()
-
-
-def _extract_title(text: str, max_len: int = 72) -> str:
-    m = _SUMMARY_RE.search(text)
-    if m:
-        title = m.group(1).strip()
-    else:
-        first = text.strip().split('\n')[0] if text.strip() else ''
-        title = re.sub(r'^[#*>\-\s]+', '', first).strip()
-    if len(title) > max_len:
-        title = title[:max_len - 1] + '…'
-    return title or '...'
-
-
-def fold_segments(text: str) -> list[FoldSegment]:
-    """Split agent response into per-turn fold segments."""
-    if not text:
-        return []
-    cleaned = _QUAD_BACKTICK_RE.sub(lambda m: '~' * len(m.group(1)), text)
-    parts = _TURN_MARKER_RE.split(cleaned)
-    if len(parts) <= 1:
-        return [FoldSegment(title=_extract_title(text), body=text, turn=1, is_last=True)]
-    segments: list[FoldSegment] = []
-    if parts[0].strip():
-        segments.append(FoldSegment(title=_extract_title(parts[0]), body=parts[0], turn=0))
-    for i in range(1, len(parts), 2):
-        turn_num = int(parts[i]) if i < len(parts) else len(segments) + 1
-        body = parts[i + 1] if i + 1 < len(parts) else ''
-        body = body.replace('~' * 4, '````')
-        segments.append(FoldSegment(title=_extract_title(body), body=body, turn=turn_num))
-    if segments:
-        segments[-1].is_last = True
-    return segments
 
 
 # Render cache: (content_hash, width) -> rendered object

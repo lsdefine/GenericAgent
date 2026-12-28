@@ -3,7 +3,7 @@
 Goal of this module: keep TUI files (tuiapp_v2.py / tui_v3.py) thin. They only
 need to forward `/update`, `/autorun`, `/morphling`, `/goal`, `/hive`
 to the corresponding `build_*_prompt(args)` here, and ask
-`list_scheduler_tasks()` / `start_scheduler_task()` for the `/scheduler` picker.
+`list_scheduler_tasks()` / `list_launchable_services()` for the `/scheduler` picker.
 
 Design (per user 2026-05-27):
 - All non-/scheduler commands are *prompt injection*: we craft a system-style
@@ -267,39 +267,6 @@ def build_conductor_prompt(args_text: str = "") -> str:
     )
 
 
-# ----- /scheduler reflect-task discovery + launch -------------------------
-
-def list_reflect_tasks() -> list[dict]:
-    """Return [{name, path, doc}] for every reflect/*.py task script.
-
-    `doc` is the module docstring's first line (best-effort) so the picker can
-    show a one-liner next to each name.  Empty list if reflect/ doesn't exist.
-    """
-    out: list[dict] = []
-    refl = _ROOT / "reflect"
-    if not refl.is_dir():
-        return out
-    for p in sorted(refl.glob("*.py")):
-        if p.name.startswith("_"):
-            continue
-        doc = ""
-        try:
-            # Cheap docstring sniff: read first ~40 lines, look for """...""".
-            head = p.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]
-            joined = "\n".join(head)
-            for q in ('"""', "'''"):
-                i = joined.find(q)
-                if i != -1:
-                    j = joined.find(q, i + 3)
-                    if j != -1:
-                        doc = joined[i + 3:j].strip().splitlines()[0].strip()
-                        break
-        except Exception:
-            pass
-        out.append({"name": p.stem, "path": str(p), "doc": doc})
-    return out
-
-
 # ----- service_manager.pyw parity: every launchable service ---------------------------
 
 _HUB_EXCLUDES = {"goal_mode.py", "chatapp_common.py", "tuiapp.py"}
@@ -544,35 +511,6 @@ def list_scheduler_tasks() -> list[dict]:
             "enabled": bool(data.get("enabled", True)),
         })
     return out
-
-
-def start_reflect_task(name: str) -> tuple[bool, str]:
-    """Spawn `python reflect/<name>.py` detached.  Returns (ok, message).
-
-    Detached because reflect tasks are long-running; we don't want them to die
-    with the TUI.  On Windows we use CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW
-    so no console pops up (per CONSTITUTION rule 14: only at launch layer, no
-    monkeypatching subprocess.Popen).
-    """
-    script = _ROOT / "reflect" / f"{name}.py"
-    if not script.is_file():
-        return False, f"reflect/{name}.py 不存在"
-    try:
-        flags = 0
-        if os.name == "nt":
-            flags = 0x00000200 | 0x08000000  # NEW_PROCESS_GROUP | NO_WINDOW
-        subprocess.Popen(
-            [sys.executable, str(script)],
-            cwd=str(_ROOT),
-            creationflags=flags,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            close_fds=True,
-        )
-        return True, f"已启动 reflect/{name}.py"
-    except Exception as e:
-        return False, f"启动失败: {type(e).__name__}: {e}"
 
 
 # ----- dispatch table for the TUI to register against ---------------------

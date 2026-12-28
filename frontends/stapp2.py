@@ -14,7 +14,7 @@ try:
     _embed_html = lambda html, **kw: _st_iframe(html, **{k: max(v, 1) if isinstance(v, int) else v for k, v in kw.items()})
 except (ImportError, AttributeError):
     from streamlit.components.v1 import html as _embed_html  # ≤1.55
-import time, json, re, threading, queue
+import time, re, threading, queue
 from datetime import datetime
 from agentmain import GeneraticAgent
 
@@ -825,28 +825,6 @@ body, [data-testid="stAppViewContainer"], .stApp {{
     font-size: calc(1rem * var(--app-font-scale, 1)) !important;
 }}
 </style>
-"""
-
-
-def build_dynamic_font_update_script(scale_percent: float) -> str:
-    css = json.dumps(build_dynamic_font_css(scale_percent))
-    return f"""
-<script>
-(() => {{
-    const cssText = {css};
-    const parser = new DOMParser();
-    const parsed = parser.parseFromString(cssText, 'text/html');
-    const nextStyle = parsed.querySelector('#dynamic-font-scale-style');
-    if (!nextStyle) return;
-    const hostDoc = window.parent && window.parent.document ? window.parent.document : document;
-    const existing = hostDoc.querySelector('#dynamic-font-scale-style');
-    if (existing) {{
-        existing.textContent = nextStyle.textContent;
-    }} else {{
-        hostDoc.head.appendChild(nextStyle);
-    }}
-}})();
-</script>
 """
 
 

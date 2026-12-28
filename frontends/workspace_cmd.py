@@ -412,15 +412,6 @@ def current() -> Optional[dict]:
     return {"name": name, "path": ent.get("path") or ""}
 
 
-def is_dangling(name: str) -> bool:
-    """junction 指向的真实目标是否已失效(被删/盘断开)。"""
-    link = _link_path(name)
-    if not is_dir_link(link):
-        return True
-    t = link_target(link)
-    return not (t and os.path.isdir(t))
-
-
 def remove(name: str) -> None:
     """显式注销:删 junction(不动真实文件)+ 删注册表条目。若正激活该项目则一并删锚。"""
     link = _link_path(name)

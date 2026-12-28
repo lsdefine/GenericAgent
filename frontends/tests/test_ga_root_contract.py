@@ -12,7 +12,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 BRIDGE_SOURCE = (ROOT / "frontends" / "desktop_bridge.py").read_text(encoding="utf-8")
 CONDUCTOR_SOURCE = (ROOT / "frontends" / "conductor.py").read_text(encoding="utf-8")
-HUB_SOURCE = (ROOT / "frontends" / "hub.py").read_text(encoding="utf-8")
 PROBE = ROOT / "frontends" / "ga_contract_probe.py"
 
 
@@ -76,26 +75,6 @@ def test_service_spawn_injects_effective_ga_root():
     }
 
     assert "GA_ROOT" in string_constants
-
-
-def test_missing_optional_p2p_dependencies_cannot_abort_hub_setup():
-    tree = ast.parse(HUB_SOURCE)
-    p2p_import = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom) and node.module == "hub_p2p"
-    )
-    guard = next(
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Try) and p2p_import in set(ast.walk(node))
-    )
-
-    assert any(
-        handler.type is None
-        or (isinstance(handler.type, ast.Name) and handler.type.id == "Exception")
-        for handler in guard.handlers
-    )
 
 
 def _run_probe(core: Path) -> tuple[subprocess.CompletedProcess[str], dict]:

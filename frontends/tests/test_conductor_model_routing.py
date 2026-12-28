@@ -58,6 +58,8 @@ class FakeAgent:
         self.llmclients = [Client(name) for name in names]
         self.llm_no = 0
         self.llmclient = self.llmclients[0]
+        self._model_lock = threading.RLock()
+        self.is_running = False
         self.next_llm_calls: list[int] = []
         self.reloads = 0
         self.failing = failing or set()
@@ -328,7 +330,7 @@ def test_conductor_defers_events_without_models_and_recovers(monkeypatch):
     with pytest.raises(EndOfInbox):
         instance._run()
 
-    assert instance.agent.submissions == ["deferred,recovery"]
+    assert instance.agent.submissions == [conductor.HEADER + "deferred,recovery"]
     model_payloads = [item["model"] for item in payloads if item["type"] == "model"]
     assert model_payloads[0]["effective"] is None
     assert model_payloads[0]["fallbackReason"] == "no_models"
@@ -425,7 +427,7 @@ def test_websocket_switch_reconnect_and_busy_error(monkeypatch):
     monkeypatch.setattr(conductor, "schedule_broadcast", lambda _: None)
     # Do not enter TestClient lifespan: no real runner or IM poller is started.
     client = TestClient(conductor.app)
-    with client.websocket_connect("/ws") as ws:
+    with client.websocket_connect("ws://localhost/ws") as ws:
         assert ws.receive_json()["llm"] == 0
         ws.send_json({"llm": 1})
         assert ws.receive_json() == {"type": "model_selected", "llm": 1}
@@ -438,7 +440,7 @@ def test_websocket_switch_reconnect_and_busy_error(monkeypatch):
         instance.agent.task_queue.task_done()
         ws.send_json({"llm": 99})
         assert ws.receive_json()["type"] == "model_error"
-    with client.websocket_connect("/ws") as ws:
+    with client.websocket_connect("ws://localhost/ws") as ws:
         hello = ws.receive_json()
         assert hello["llm"] == hello["model"]["effective"] == 1
 

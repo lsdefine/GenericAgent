@@ -209,7 +209,7 @@ def phone_session():
     def put(text):
         if text == '/exit': return lambda: (agent.abort(), agent.task_queue.put('exit'))
         if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-        agent.put_task(text, source='hub')
+        agent.put_task(text, source='hub', with_queue=False)
     client = connect(agent, 'phone', put_task=put)
     agent.run()
     client.close()

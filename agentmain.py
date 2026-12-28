@@ -50,9 +50,9 @@ class GenericAgent:
         self.task_dir = None
         self.history = []; self.handler = None; self.all_outputs = []
         self.task_queue = queue.Queue() 
+        self.updated = threading.Event()  # all_outputs changed; clear before reading
         self.is_running = False; self.stop_sig = False; self.llm_no = 0;
-        # Output queue of the task currently executing (None when idle). Lets a UI that
-        # lost its own handle (page refresh, second client) re-attach to the live task.
+        # Last task identity for Suggest: its display queue or an opaque token.
         self._current_queue = None  
         self.inc_out = False; self.verbose = True
         self.peer_hint = True
@@ -142,9 +142,9 @@ class GenericAgent:
             try: sess.active_response.close()
             except Exception: pass
             
-    def put_task(self, query, source="user", images=None, *, media=None):
-        """media: ordered native text and media_block(...) blocks following the query."""
-        display_queue = queue.Queue()
+    def put_task(self, query, source="user", images=None, *, media=None, with_queue=True):
+        """media: ordered text/media blocks. with_queue=False returns None; observe all_outputs instead."""
+        display_queue = queue.Queue() if with_queue else None
         self.task_queue.put({"query": query, "source": source, "images": images or [],
                              "media": media or [], "output": display_queue})
         return display_queue
@@ -171,20 +171,28 @@ class GenericAgent:
             if isinstance(task, str): break
             raw_query, source, display_queue = task["query"], task["source"], task["output"]
             full_resp = ""; last_pos = 0; curr_turn = 0; turn_resps = []
-            record = None
+            record = {"input": raw_query, "outputs": turn_resps, "source": source, "done": False}
+            self.all_outputs.append(record)
+            if len(self.all_outputs) > 10000: self.all_outputs = self.all_outputs[-5000:]
             try:
                 with self._model_lock:
                     self.load_llm_sessions()
-                    self.is_running = True; self._current_queue = display_queue
-                raw_query = self._handle_slash_cmd(raw_query, display_queue)
-                if raw_query is None: continue
+                    self.is_running = True; self._current_queue = display_queue or object()  # keep per-task identity for Suggest
+                if raw_query.lstrip().startswith('/'):
+                    reply = queue.SimpleQueue()  # slash hooks send their result via put()
+                    raw_query = self._handle_slash_cmd(raw_query, reply)
+                    while not reply.empty():
+                        item = reply.get()
+                        if 'done' in item: turn_resps.append(item['done'])
+                        if display_queue: display_queue.put(item)
+                    if raw_query is None:
+                        record['done'] = True
+                        continue
                 if len(raw_query) > 2000:
                     task_file = os.path.join(script_dir, 'temp', f'user_prompt_{os.getpid()}_{time.time_ns()}.md')
                     with open(task_file, 'w', encoding='utf-8') as f: f.write(raw_query)
                     raw_query = f'Long user prompt saved to {task_file}. Read and execute.'
-                record = {"input": raw_query, "outputs": turn_resps, "source": source, "done": False}
-                self.all_outputs.append(record)
-                if len(self.all_outputs) > 10000: self.all_outputs = self.all_outputs[-5000:]
+                self.updated.set()
                 rquery = smart_format(raw_query.replace('\n', ' '), max_str_len=200)
                 self.history.append(f"[USER]: {rquery}")
                 sys_prompt = get_system_prompt() + '\n'.join(self.extra_sys_prompts) + getattr(self.llmclient.backend, 'extra_sys_prompt', '')
@@ -213,21 +221,24 @@ class GenericAgent:
                     if self.stop_sig: break
                     if isinstance(chunk, dict) and 'turn' in chunk: 
                         curr_turn = chunk['turn']; turn_resps.append(''); continue
-                    full_resp += chunk;  turn_resps[-1] += chunk
+                    turn_resps[-1] += chunk
+                    self.updated.set()
+                    if not display_queue: continue
+                    full_resp += chunk
                     if len(full_resp) - last_pos > 30 or 'LLM Running' in chunk:
                         display_queue.put({'next': full_resp[last_pos:] if self.inc_out else full_resp, 
                                            'source': source, 'turn': curr_turn, 'outputs': turn_resps[-2:]})
                         last_pos = len(full_resp)
-                if self.inc_out and last_pos < len(full_resp):
+                if display_queue and self.inc_out and last_pos < len(full_resp):
                     display_queue.put({'next': full_resp[last_pos:], 'source': source,
                                     'turn': curr_turn, 'outputs': turn_resps[-2:]})
                 record["done"] = True
-                display_queue.put({'done': full_resp, 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
+                if display_queue: display_queue.put({'done': full_resp, 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
                 self.history = handler.history_info
             except Exception as e:
                 print("Backend Error:", error := format_error(e))
-                if record is not None: record.update(error=error, done=True)
-                display_queue.put({'done': full_resp + f'\n```\n{error}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
+                record.update(error=error, done=True)
+                if display_queue: display_queue.put({'done': full_resp + f'\n```\n{error}\n```', 'source': source, 'turn': curr_turn, 'outputs': turn_resps.copy()})
             finally:
                 if self.stop_sig: print('User aborted the task.')
                 if self.handler is not None: self.handler.code_stop_signal.append(1)
@@ -236,6 +247,7 @@ class GenericAgent:
                     try: self.load_llm_sessions()
                     except Exception as e: print(f'[ERROR] Failed to reload models: {e}')
                 self.task_queue.task_done()
+                self.updated.set()
 
 GeneraticAgent = GenericAgent
 
@@ -319,7 +331,7 @@ if __name__ == '__main__':
             import frontends.hub as hub
             def _hub_put(t):
                 if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-                agent.put_task(t, source='hub')
+                agent.put_task(t, source='hub', with_queue=False)
             hub.connect(agent, f'reflect/{os.path.splitext(os.path.basename(args.reflect))[0]}', put_task=_hub_put)
         except Exception: pass
         while True:

@@ -111,7 +111,7 @@ def main():
     def put(text):
         if text == '/exit': return lambda: (agent.abort(), agent.task_queue.put('exit'))
         if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-        agent.put_task(text, source='hub')
+        agent.put_task(text, source='hub', with_queue=False)
     client = hub.connect(agent, 'host', put_task=put, on_ev=sup.on_ev,
                          sub=['idle', 'user_act', 'gone'], fixed=True, extra_ops={'host': sup.handle})
     agent.run()

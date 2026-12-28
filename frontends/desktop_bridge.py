@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import asyncio, atexit, contextlib, copy, importlib, json, os, re, shutil, subprocess, sys
 from collections import Counter, deque
-import threading, time, traceback, uuid
+import threading, time, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -141,22 +141,20 @@ def strip_final_info_marker(text: Any) -> str:
     return _FINAL_INFO_RE.sub('', str(text or ''))
 
 
-def normalize_final_turn_segs(full: str, outputs: Any) -> Optional[List[str]]:
-    if not outputs or not isinstance(outputs, (list, tuple)):
-        return None
-    segs = [strip_final_info_marker(s) for s in outputs]
-    full_text = strip_final_info_marker(full)
-    if not segs:
-        return None
-    joined = "".join(segs)
-    if full_text.strip() == joined.strip():
-        return segs
-    if joined and full_text.startswith(joined):
-        suffix = full_text[len(joined):]
-        if suffix.strip():
-            segs[-1] = segs[-1] + suffix
-        return segs
-    return None
+class _BridgeEvent(threading.Event):
+    """Coalesce GA writes until the bridge takes its next snapshot."""
+    def __init__(self, sync):
+        super().__init__()
+        self.sync = sync
+
+    def set(self):
+        if self.is_set(): return
+        super().set()
+        if hub.loop is None:
+            self.sync()
+        else:
+            with contextlib.suppress(RuntimeError):  # loop shutting down
+                hub.loop.call_soon_threadsafe(self.sync)
 
 
 # ─── Empty-turn microcopy (i18n) ───
@@ -249,6 +247,7 @@ class Session:
     updated_at: float = field(default_factory=time.time)
     messages: List[dict] = field(default_factory=list)
     msg_seq: int = 0
+    last_output: Any = None
     output_cache_source: Any = None
     output_cache_count: int = 0
     output_cache_tail: int = 0
@@ -771,12 +770,13 @@ class AgentManager:
                 meta = restore_agent(agent, self.ga_root, self._session_dict(sess))
                 sess.log_refs = meta["log_refs"]
             agent.suggest_mode = getattr(sess, "suggest_mode", "off")
-            agent.inc_out = True
             agent.verbose = True
-            threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
             sess.agent = agent
             sess.pending_restore = False
             self._sync_display_cache(sess)
+            if hasattr(agent, "updated"):
+                agent.updated = _BridgeEvent(lambda: self._sync_outputs(sess))
+            threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
             from frontends import hub
             hub.connect(agent, f"desktop-{sess.id}",
                         put_task=lambda text: self._hub_command(sess, "put", text),
@@ -954,8 +954,10 @@ class AgentManager:
     def _sync_display_cache(self, sess: Session):
         """Disposable projection. Completed prefixes are reused; GA owns all text."""
         agent = sess.agent
+        if isinstance(getattr(agent, "updated", None), _BridgeEvent):
+            return  # live projection is owned by _sync_outputs, not by HTTP reads
         if agent is None or sess.status == "running" or getattr(agent, "is_running", False):
-            return  # stream queue supplies the temporary in-progress overlay
+            return
         tasks = getattr(agent, "all_outputs", None)
         if tasks is None:
             return
@@ -980,6 +982,7 @@ class AgentManager:
         last_size = len(display_messages(tasks[-1:])) if tasks else 0
         sess.output_cache_tail = len(sess.messages) - last_size
         sess.output_cache_signature = signature
+        sess.last_output = tasks[-1] if tasks else None
 
     def snapshot(self, sess: Session, include_messages: bool = True) -> dict:
         if include_messages:
@@ -1047,7 +1050,8 @@ class AgentManager:
                 self.active_session_id = next(iter(self.sessions), None)
             # Retire the turn identity before aborting so a late runner cannot
             # persist and resurrect the deleted session file.
-            sess.cancel_requested = True
+            sess.cancel_requested = self._session_has_unfinished_work(sess)
+            sess.running_llm_no = sess.running_model = None
             sess.active_turn_id = ""
             sess.status = "cancelled"
             sess.partial = None
@@ -1076,7 +1080,9 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            if sess.status == "running":
+            if isinstance(getattr(sess.agent, "updated", None), _BridgeEvent):
+                self._sync_outputs(sess)
+            if self._session_has_unfinished_work(sess):
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
             if sess.agent is None and _e2e_control_token() is None:
                 if sess.pending_restore:
@@ -1093,195 +1099,108 @@ class AgentManager:
             if image_metas:
                 extra["images"] = image_metas
             user_msg = self.add_message(sess, "user", prompt, **extra)
-            turn_id = uuid.uuid4().hex
-            sess.status = "running"
-            sess.cancel_requested = False
-            sess.active_turn_id = turn_id
-            sess.last_error = ""
-            _turn_start = time.time()
-            sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": _turn_start, "partial": True,
-                            "turn_started": _turn_start,  # stable turn-start clock (ts gets bumped on each stream chunk)
-                            "curr_turn": 0, "turn_segs": []}  # turn_segs[i]=第i轮全文(权威结构化,前端按轮渲染);content保留双轮兜底
+            self._begin_turn(sess)
             image_paths = [m["path"] for m in (image_metas or []) if m.get("path")]
-            t = threading.Thread(
-                target=self.run_agent_turn,
-                args=(sess, agent_prompt, image_paths or None, turn_id),
-                daemon=True,
-                name=f"Turn-{sid}",
-            )
-            sess.thread = t
-            t.start()
-            seq = sess.msg_seq
-        emit_session_state(sess, "running")
-        return {"ok": True, "sessionId": sid, "accepted": True, "userMessageId": user_msg["id"], "seq": seq}
+            args = sess, agent_prompt, image_paths, sess.active_turn_id
+            if isinstance(getattr(sess.agent, "updated", None), _BridgeEvent):
+                self.run_agent_turn(*args)
+            else:  # GA roots predating updated still need a queue reader.
+                sess.thread = threading.Thread(target=self.run_agent_turn, args=args, daemon=True)
+                sess.thread.start()
+            return {"ok": True, "sessionId": sid, "accepted": True, "userMessageId": user_msg["id"], "seq": sess.msg_seq}
 
-    def run_agent_turn(
-        self,
-        sess: Session,
-        prompt: str,
-        images: Optional[list] = None,
-        turn_id: str = "",
-    ):
-        def turn_state() -> tuple[bool, bool]:
-            with self.lock:
-                return sess.active_turn_id == turn_id, sess.cancel_requested
-
-        try:
-            is_current, _ = turn_state()
-            if not is_current:
-                return
-            if _consume_e2e_next_turn() == "empty":
-                with self.lock:
-                    if sess.active_turn_id != turn_id:
-                        return
-                    sess.partial = None
-                    self.add_message(sess, "assistant", empty_turn_fallback())
-                    sess.running_llm_no = None
-                    sess.running_model = None
-                    sess.status = "idle"
-                    sess.active_turn_id = ""
-                    sess.last_error = ""
-                emit_session_state(sess, "idle")
-                return
-            if sess.agent is None:
-                with self.mutation():
-                    self.make_agent(sess)
-            agent = sess.agent
-            from desktop_history import preview
+    def _begin_turn(self, sess):
+        agent, now = sess.agent, time.time()
+        sess.status, sess.active_turn_id = "running", uuid.uuid4().hex
+        sess.cancel_requested, sess.last_error = False, ""
+        sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": now,
+                        "partial": True, "turn_started": now, "curr_turn": 0, "turn_segs": []}
+        if agent:
+            sess.running_llm_no = agent.llm_no
+            backend = getattr(getattr(agent, "llmclient", None), "backend", None)
+            sess.running_model = next((str(getattr(backend, k)) for k in ("current_name", "name", "model")
+                                       if getattr(backend, k, None)), None)
             log_path = getattr(agent, "log_path", None)
+            if log_path and not any(r["name"] == Path(log_path).name for r in sess.log_refs):
+                from desktop_history import preview
+                sess.log_refs.append({"name": Path(log_path).name, "started_at": now,
+                                      "first_message": preview(sess.messages[-1]["content"])})
+                self._persist_session(sess)
+        emit_session_state(sess, "running")
+
+    def run_agent_turn(self, sess, prompt, images=None, turn_id=""):
+        try:
             with self.lock:
-                if log_path and not any(r["name"] == Path(log_path).name for r in sess.log_refs):
-                    sess.log_refs.append({"name": Path(log_path).name,
-                                          "started_at": time.time(), "first_message": preview(prompt)})
-                    self._persist_session(sess)
-                sess.running_llm_no = agent.llm_no
-                try:
-                    running_backend = agent.llmclient.backend
-                    sess.running_model = str(
-                        getattr(running_backend, "current_name", None)
-                        or getattr(running_backend, "name", None)
-                        or getattr(running_backend, "model", None)
-                        or ""
-                    ) or None
-                except Exception:
-                    sess.running_model = None
-            full = ""
-            done_outputs = None  # done时agent给的全量轮文本(turn_resps.copy())
-            if hasattr(agent, "put_task"):
-                display_q = agent.put_task(prompt, images=images or [])
-                pieces = []
-                import queue as _queue
-                while True:
-                    is_current, is_cancelled = turn_state()
-                    if not is_current:
-                        return
-                    if is_cancelled:
-                        break
-                    try:
-                        item = display_q.get(timeout=1.0)
-                    except _queue.Empty:
-                        continue
-                    if isinstance(item, dict):
-                        if item.get("next"):
-                            text = str(item["next"])
-                            pieces.append(text)
-                            with self.lock:
-                                if sess.partial is not None and sess.active_turn_id == turn_id:
-                                    sess.partial["content"] = "".join(pieces) if getattr(agent, "inc_out", False) else text
-                                    sess.partial["ts"] = time.time()
-                                    sess.updated_at = time.time()
-                                    # 轨道2: bridge 归一化为前端直接可渲染的 0 基 turn_segs；outputs=turn_resps[-2:]
-                                    _t = int(item.get("turn", 0) or 0)
-                                    _outs = item.get("outputs") or []
-                                    _idx = max(0, _t - 1)
-                                    sess.partial["curr_turn"] = _idx
-                                    _segs = sess.partial["turn_segs"]
-                                    while len(_segs) <= _idx:
-                                        _segs.append("")
-                                    if _outs:
-                                        _segs[_idx] = str(_outs[-1])
-                                        if len(_outs) >= 2 and _idx >= 1:
-                                            _segs[_idx - 1] = str(_outs[-2])
-                                    _turn_start = sess.partial["turn_started"]
-                                    hub.emit({"type": "partial-update", "sessionId": sess.id,
-                                              "turn_started": _turn_start, "usageLabel": _usage_label(agent, sess.partial),
-                                              "content": sess.partial["content"],
-                                              "turn_segs": list(_segs), "curr_turn": _idx})
-                        if "done" in item:
-                            full = strip_final_info_marker(item.get("done") or "")
-                            done_outputs = normalize_final_turn_segs(full, item.get("outputs"))  # done时=turn_resps.copy()全量轮
-                            if done_outputs:
-                                with self.lock:
-                                    if sess.partial is not None and sess.active_turn_id == turn_id:
-                                        sess.partial["content"] = full
-                                        sess.partial["ts"] = time.time()
-                                        sess.partial["updatedAt"] = sess.partial["ts"] if "updatedAt" in sess.partial else sess.partial.get("updatedAt")
-                                        sess.partial["curr_turn"] = max(0, len(done_outputs) - 1)
-                                        sess.partial["turn_segs"] = list(done_outputs)
-                                        sess.updated_at = time.time()
-                            break
-                    else:
-                        pieces.append(str(item))
-                if not full and pieces:
-                    full = pieces[-1] if not getattr(agent, "inc_out", False) else "".join(pieces)
-            else:
-                full = "GenericAgent object has no put_task method"
-            is_current, is_cancelled = turn_state()
-            if not is_current:
-                return
-            if not full:
-                full = empty_turn_fallback()
-            if is_cancelled:
+                if turn_id != sess.active_turn_id: return
+                if _consume_e2e_next_turn() == "empty":
+                    return self._finish_turn(sess, [])
+                agent = sess.agent or self.make_agent(sess)
+                if isinstance(getattr(agent, "updated", None), _BridgeEvent):
+                    return agent.put_task(prompt, images=images, with_queue=False)
+                legacy = agent.put_task(prompt, images=images)
+            while True:
+                item = legacy.get()
                 with self.lock:
-                    sess.partial = None
-                    sess.running_llm_no = None
-                    sess.running_model = None
-                    if sess.active_turn_id == turn_id:
-                        sess.active_turn_id = ""
-                    # Ensure status stays cancelled (don't overwrite)
-                    if sess.status != "cancelled":
-                        sess.status = "cancelled"
-                    sess.updated_at = time.time()
-                emit_session_state(sess, "cancelled")
-                return
+                    if turn_id != sess.active_turn_id: return
+                    if "done" in item:
+                        return self._finish_turn(sess, [item["done"]])
+                    if "next" in item:
+                        self._stream(sess, [item["next"]])
+        except Exception as exc:
             with self.lock:
-                if sess.active_turn_id != turn_id:
+                if turn_id == sess.active_turn_id:
+                    self._finish_turn(sess, [], exc)
+
+    def _sync_outputs(self, sess):
+        with self.lock:
+            if self.sessions.get(sess.id) is not sess: return
+            agent = sess.agent
+            agent.updated.clear()
+            records = agent.all_outputs
+            i = len(records)
+            while i and records[i - 1] is not sess.last_output: i -= 1
+            for record in records[i:]:
+                done = record.get("done", True)
+                if done: sess.last_output = record
+                if sess.cancel_requested:
+                    sess.cancel_requested = not done
+                    continue
+                if not sess.partial:
+                    self.add_message(sess, "user", record["input"])
+                    self._begin_turn(sess)
+                steps = list(record["outputs"])
+                if not done:
+                    if steps: self._stream(sess, steps)
                     return
-                turn_started = sess.partial.get("turn_started") if sess.partial else None
-                full = strip_final_info_marker(full)
-                import plan_state
+                if record.get("error"):
+                    steps.append(f"\n```\n{record['error']}\n```")
+                self._finish_turn(sess, steps)
+
+    def _stream(self, sess, steps):
+        partial = sess.partial
+        data = dict(content="".join(steps), turn_segs=steps, curr_turn=len(steps)-1)
+        sess.updated_at = time.time()
+        partial.update(ts=sess.updated_at, **data)
+        hub.emit({"type": "partial-update", "sessionId": sess.id, **data,
+                  "turn_started": partial["turn_started"], "usageLabel": _usage_label(sess.agent, partial)})
+
+    def _finish_turn(self, sess, steps, error=None):
+        import plan_state
+        steps = [strip_final_info_marker(s) for s in steps]
+        if not any(steps): steps = [empty_turn_fallback()]
+        full = "".join(steps)
+        if not error:
+            with contextlib.suppress(Exception):
                 plan_state.sync_plan_path_from_text(sess, full, sess.cwd or self.ga_root)
-                # 轨道2: 落库时带结构化全量轮(权威turn_segs),前端按轮渲染;content保留兜底
-                _final_segs = normalize_final_turn_segs(full, done_outputs)
-                msg_extra = {}
-                if _final_segs:
-                    msg_extra["turn_segs"] = _final_segs
-                if turn_started:
-                    msg_extra["usageLabel"] = _usage_label(agent, sess.partial)
-                    msg_extra["executionMs"] = round((time.time() - turn_started) * 1000)
-                sess.partial = None
-                self.add_message(sess, "assistant", full, **msg_extra)
-                sess.running_llm_no = None
-                sess.running_model = None
-                sess.status = "idle"
-                sess.active_turn_id = ""
-                sess.last_error = ""
-            emit_session_state(sess, "idle")
-        except Exception as e:
-            tb = traceback.format_exc()
-            with self.lock:
-                if sess.active_turn_id != turn_id:
-                    return
-                sess.partial = None
-                sess.running_llm_no = None
-                sess.running_model = None
-                sess.status = "error"
-                sess.active_turn_id = ""
-                sess.last_error = str(e)
-                self.add_message(sess, "error", str(e))
-            bridge_print(f"[turn] error: {e}")
-            print(tb, file=sys.stderr)
-            emit_session_state(sess, "error")
+            self.add_message(sess, "assistant", full, turn_segs=steps,
+                             usageLabel=_usage_label(sess.agent, sess.partial),
+                             executionMs=round((time.time() - sess.partial["turn_started"]) * 1000))
+        else:
+            self.add_message(sess, "error", str(error))
+        sess.partial = sess.running_llm_no = sess.running_model = None
+        sess.active_turn_id, sess.last_error = "", str(error or "")
+        sess.status = "error" if error else "idle"
+        emit_session_state(sess, sess.status)
 
     def messages(self, sid: str, after: int = 0, limit: int = 200) -> dict:
         with self.lock:
@@ -1323,7 +1242,8 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            sess.cancel_requested = True
+            sess.cancel_requested = self._session_has_unfinished_work(sess)
+            sess.running_llm_no = sess.running_model = None
             if sess.agent and hasattr(sess.agent, "abort"):
                 with contextlib.suppress(Exception):
                     sess.agent.abort()

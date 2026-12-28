@@ -248,17 +248,11 @@ class Session:
     messages: List[dict] = field(default_factory=list)
     msg_seq: int = 0
     last_output: Any = None
-    output_cache_source: Any = None
-    output_cache_count: int = 0
-    output_cache_tail: int = 0
-    output_cache_signature: Any = None
     partial: Optional[dict] = None
     status: str = "idle"  # idle|running|error|cancelled
     agent: Any = None
     pending_restore: bool = False  # Only records read back from storage await restoration.
-    thread: Optional[threading.Thread] = None
     cancel_requested: bool = False
-    active_turn_id: str = ""
     last_error: str = ""
     pinned: bool = False
     untitled: bool = True
@@ -371,8 +365,7 @@ class AgentManager:
         task_queue = getattr(agent, "task_queue", None)
         unfinished = int(getattr(task_queue, "unfinished_tasks", 0) or 0)
         agent_running = bool(getattr(agent, "is_running", False))
-        thread_running = bool(session.thread and session.thread.is_alive())
-        return session.status == "running" or unfinished > 0 or agent_running or thread_running
+        return session.status == "running" or unfinished > 0 or agent_running
 
     def _running_session_ids_locked(self) -> List[str]:
         retired_sessions = getattr(self, "_retired_sessions", {})
@@ -766,16 +759,17 @@ class AgentManager:
                 agent.next_llm(int(sess.llm_no))
             sess.llm_no = agent.llm_no
             if sess.has_content:
-                from desktop_history import restore_agent
+                from desktop_history import restore_agent, display_messages
                 meta = restore_agent(agent, self.ga_root, self._session_dict(sess))
                 sess.log_refs = meta["log_refs"]
+                sess.messages = display_messages(agent.all_outputs)
+                sess.msg_seq = len(sess.messages)
+                sess.last_output = agent.all_outputs[-1] if agent.all_outputs else None
             agent.suggest_mode = getattr(sess, "suggest_mode", "off")
             agent.verbose = True
             sess.agent = agent
             sess.pending_restore = False
-            self._sync_display_cache(sess)
-            if hasattr(agent, "updated"):
-                agent.updated = _BridgeEvent(lambda: self._sync_outputs(sess))
+            agent.updated = _BridgeEvent(lambda: self._sync_outputs(sess))
             threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
             from frontends import hub
             hub.connect(agent, f"desktop-{sess.id}",
@@ -951,42 +945,7 @@ class AgentManager:
             return {"current": None, "isMixin": False, "llmNo": sess.llm_no,
                     "runningLlmNo": sess.running_llm_no, "runningModel": sess.running_model}
 
-    def _sync_display_cache(self, sess: Session):
-        """Disposable projection. Completed prefixes are reused; GA owns all text."""
-        agent = sess.agent
-        if isinstance(getattr(agent, "updated", None), _BridgeEvent):
-            return  # live projection is owned by _sync_outputs, not by HTTP reads
-        if agent is None or sess.status == "running" or getattr(agent, "is_running", False):
-            return
-        tasks = getattr(agent, "all_outputs", None)
-        if tasks is None:
-            return
-        signature = (len(tasks), str(tasks[-1].get("input", "")),
-                     tuple(tasks[-1].get("outputs") or [])) if tasks else (0,)
-        reset = sess.output_cache_source is not tasks or len(tasks) < sess.output_cache_count
-        if not reset and signature == sess.output_cache_signature and (sess.messages or not tasks):
-            return
-        from desktop_history import display_messages
-        start = 0 if reset or not sess.messages else max(0, sess.output_cache_count - 1)
-        offset = 0 if start == 0 else sess.output_cache_tail
-        projected = display_messages(tasks[start:])
-        for i, message in enumerate(projected, offset):
-            # Retain display-only metadata (attachments/timestamps), never cached text.
-            old = sess.messages[i] if i < len(sess.messages) else {}
-            projected[i - offset] = {**old, **message, "id": i + 1,
-                                     "ts": message.get("ts") or old.get("ts")}
-        sess.messages[offset:] = projected
-        sess.msg_seq = len(sess.messages)
-        sess.output_cache_source = tasks
-        sess.output_cache_count = len(tasks)
-        last_size = len(display_messages(tasks[-1:])) if tasks else 0
-        sess.output_cache_tail = len(sess.messages) - last_size
-        sess.output_cache_signature = signature
-        sess.last_output = tasks[-1] if tasks else None
-
     def snapshot(self, sess: Session, include_messages: bool = True) -> dict:
-        if include_messages:
-            self._sync_display_cache(sess)
         out = {
             "sessionId": sess.id,
             "id": sess.id,
@@ -1052,7 +1011,6 @@ class AgentManager:
             # persist and resurrect the deleted session file.
             sess.cancel_requested = self._session_has_unfinished_work(sess)
             sess.running_llm_no = sess.running_model = None
-            sess.active_turn_id = ""
             sess.status = "cancelled"
             sess.partial = None
             if getattr(sess.agent, '_loop', None):
@@ -1088,11 +1046,11 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            if isinstance(getattr(sess.agent, "updated", None), _BridgeEvent):
-                self._sync_outputs(sess)
+            if sess.agent: self._sync_outputs(sess)
             if self._session_has_unfinished_work(sess):
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
-            if _e2e_control_token() is None: self.ensure_agent(sess)
+            empty = _consume_e2e_next_turn() == "empty"
+            if not empty: self.ensure_agent(sess)
             extra = {}
             if image_ids:
                 extra["image_ids"] = image_ids
@@ -1104,18 +1062,17 @@ class AgentManager:
                 extra["images"] = image_metas
             user_msg = self.add_message(sess, "user", prompt, **extra)
             self._begin_turn(sess)
-            image_paths = [m["path"] for m in (image_metas or []) if m.get("path")]
-            args = sess, agent_prompt, image_paths, sess.active_turn_id
-            if isinstance(getattr(sess.agent, "updated", None), _BridgeEvent):
-                self.run_agent_turn(*args)
-            else:  # GA roots predating updated still need a queue reader.
-                sess.thread = threading.Thread(target=self.run_agent_turn, args=args, daemon=True)
-                sess.thread.start()
+            if empty:
+                self._finish_turn(sess, [])
+            else:
+                image_paths = [m["path"] for m in (image_metas or []) if m.get("path")]
+                try: sess.agent.put_task(agent_prompt, images=image_paths, with_queue=False)
+                except Exception as exc: self._finish_turn(sess, [], exc)
             return {"ok": True, "sessionId": sid, "accepted": True, "userMessageId": user_msg["id"], "seq": sess.msg_seq}
 
     def _begin_turn(self, sess):
         agent, now = sess.agent, time.time()
-        sess.status, sess.active_turn_id = "running", uuid.uuid4().hex
+        sess.status = "running"
         sess.cancel_requested, sess.last_error = False, ""
         sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": now,
                         "partial": True, "turn_started": now, "curr_turn": 0, "turn_segs": []}
@@ -1131,29 +1088,6 @@ class AgentManager:
                                       "first_message": preview(sess.messages[-1]["content"])})
                 self._persist_session(sess)
         emit_session_state(sess, "running")
-
-    def run_agent_turn(self, sess, prompt, images=None, turn_id=""):
-        try:
-            with self.lock:
-                if turn_id != sess.active_turn_id: return
-                if _consume_e2e_next_turn() == "empty":
-                    return self._finish_turn(sess, [])
-                agent = sess.agent or self.make_agent(sess)
-                if isinstance(getattr(agent, "updated", None), _BridgeEvent):
-                    return agent.put_task(prompt, images=images, with_queue=False)
-                legacy = agent.put_task(prompt, images=images)
-            while True:
-                item = legacy.get()
-                with self.lock:
-                    if turn_id != sess.active_turn_id: return
-                    if "done" in item:
-                        return self._finish_turn(sess, [item["done"]])
-                    if "next" in item:
-                        self._stream(sess, [item["next"]])
-        except Exception as exc:
-            with self.lock:
-                if turn_id == sess.active_turn_id:
-                    self._finish_turn(sess, [], exc)
 
     def _sync_outputs(self, sess):
         with self.lock:
@@ -1202,7 +1136,7 @@ class AgentManager:
         else:
             self.add_message(sess, "error", str(error))
         sess.partial = sess.running_llm_no = sess.running_model = None
-        sess.active_turn_id, sess.last_error = "", str(error or "")
+        sess.last_error = str(error or "")
         sess.status = "error" if error else "idle"
         emit_session_state(sess, sess.status)
 
@@ -1211,7 +1145,6 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            self._sync_display_cache(sess)
             msgs = [m for m in sess.messages if int(m.get("id", 0)) > after]
             if limit > 0:
                 msgs = msgs[-limit:]
@@ -1257,7 +1190,6 @@ class AgentManager:
             if partial_text:
                 self.add_message(sess, "assistant", partial_text, stopped=True)
             sess.status = "cancelled"
-            sess.active_turn_id = ""
             sess.partial = None
             sess.updated_at = time.time()
         emit_session_state(sess, "cancelled")
@@ -2302,8 +2234,7 @@ async def restore_handler(request):
 async def session_suggest_handler(request):
     from frontends import suggest
     sid = request.match_info["sid"]
-    legacy = not request.can_read_body
-    cmd = request.query if legacy else await read_json(request)
+    cmd = await read_json(request)
     with manager.mutation():
         sess = Session(id=sid) if sid == 'new' else manager.get_session(sid)
         if sid != 'new' and isinstance(cmd.get('loop'), str): manager.ensure_agent(sess)
@@ -2313,9 +2244,7 @@ async def session_suggest_handler(request):
             result = suggest.control(agent, cmd)
             if 'error' in result: return json_ok(result, status=400)
     while 'loop' not in cmd and getattr(agent, 'suggestion', '') is None: await asyncio.sleep(.1)
-    data = suggest.state(agent)
-    if legacy: return json_ok({'text': data['suggestion'], 'mode': data['suggest_mode']})
-    return json_ok(data)
+    return json_ok(suggest.state(agent))
 
 
 async def session_model_handler(request):

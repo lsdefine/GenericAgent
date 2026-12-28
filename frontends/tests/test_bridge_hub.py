@@ -1,7 +1,6 @@
 """Real HubClient websocket transport; isolated GA with no model/API calls."""
 import asyncio
 import json
-import queue
 import sys
 from types import SimpleNamespace
 from pathlib import Path
@@ -28,18 +27,18 @@ class FakeAgent:
         self.llm_no = no
         self.llmclient.backend.name = ["zero", "one"][no]
 
-    def put_task(self, text, **kwargs):
-        self.q = queue.Queue()
+    def put_task(self, text, *, images=None, with_queue):
+        assert not with_queue
+        self.images = images
         self.is_running = text == "hold"
-        self.all_outputs.append({"input": text, "outputs": ["answer:" + text]})
-        if not self.is_running:
-            self.q.put({"done": "answer:" + text, "outputs": ["answer:" + text]})
-        return self.q
+        self.all_outputs.append({"input": text, "outputs": ["answer:" + text], "done": not self.is_running})
+        self.updated.set()
 
     def abort(self):
-        self.is_running = False
-        if hasattr(self, "q"):
-            self.q.put({"done": "stopped"})
+        if self.is_running:
+            self.is_running = False
+            self.all_outputs[-1]["done"] = True
+            self.updated.set()
 
 
 def test_desktop_hub_roundtrip(manager, monkeypatch):
@@ -174,6 +173,11 @@ def test_lazy_restore_populates_ga_once(manager, monkeypatch):
     assert connections == [agent]
     assert not manager.restore_context(sess.id)['restored']
     assert connections == [agent] and sess.agent is agent
+    prefix = list(sess.messages)
+    agent.put_task('next', with_queue=False)
+    assert sess.messages[:-2] == prefix
+    assert [m['id'] for m in sess.messages] == list(range(1, len(prefix) + 3))
+    assert [m['content'] for m in sess.messages[-2:]] == ['next', 'answer:next']
     assert manager.snapshot(sess)['loaded'] is True
 
 
@@ -194,28 +198,21 @@ def test_missing_history_never_connects(manager, monkeypatch):
     assert sess.id not in manager.sessions
 
 
-def test_display_cache_is_rebuildable_and_follows_ga(manager):
+def test_live_output_updates_partial_then_finishes_once(manager):
     sess = manager.create_session()
-    sess.agent = FakeAgent()
-    sess.agent.all_outputs = [{'input': 'one', 'outputs': ['answer1']}]
-    manager._sync_display_cache(sess)
-    prefix = sess.messages[0]
-    assert [m['content'] for m in sess.messages] == ['one', 'answer1']
-    sess.messages[0]['ts'] = 12345
-    sess.agent.all_outputs.append({'input': 'two', 'outputs': ['answer2']})
-    manager._sync_display_cache(sess)
-    assert [m['content'] for m in sess.messages] == ['one', 'answer1', 'two', 'answer2']
-    assert sess.messages[0]['ts'] == 12345
-    sess.agent.all_outputs.append({'input': 'three', 'outputs': ['answer3']})
-    prefix = sess.messages[0]
-    manager._sync_display_cache(sess)
-    assert sess.messages[0] is prefix
-    sess.messages.clear()
-    manager._sync_display_cache(sess)
-    assert len(sess.messages) == 6
-    sess.agent.all_outputs.clear()
-    manager._sync_display_cache(sess)
-    assert sess.messages == []
+    agent = sess.agent = FakeAgent()
+    agent.updated = _mod._BridgeEvent(lambda: manager._sync_outputs(sess))
+    task = {'input': 'one', 'outputs': ['first'], 'done': False}
+    agent.all_outputs.append(task)
+    agent.updated.set()
+    assert sess.partial['content'] == 'first'
+    task['outputs'].append('second')
+    task['done'] = True
+    agent.updated.set()
+    agent.updated.set()
+    assert sess.partial is None
+    assert [m['content'] for m in sess.messages] == ['one', 'firstsecond']
+    assert sess.messages[-1]['turn_segs'] == ['first', 'second']
 
 
 def test_new_session_is_not_pending_restore_until_bridge_reload(manager, monkeypatch):
@@ -245,10 +242,12 @@ def test_new_prompt_initializes_ga_without_restore_path(manager, monkeypatch):
     def unexpected(*args, **kwargs):
         raise AssertionError('new prompt must not enter history restoration')
     monkeypatch.setattr(manager, 'restore_context', unexpected)
-    result = manager.submit_prompt(sess.id, 'hello')
+    files, images = [{'path': '/tmp/data.csv'}], [{'path': '/tmp/photo.png'}]
+    result = manager.submit_prompt(sess.id, 'hello', files_meta=files, image_metas=images)
     assert result['accepted']
-    sess.thread.join(timeout=3)
-    assert not sess.thread.is_alive()
-    assert sess.agent is not None
+    assert sess.agent.all_outputs[0]['input'] == '/tmp/data.csv\nhello'
+    assert sess.agent.images == ['/tmp/photo.png']
+    assert sess.messages[0]['content'] == 'hello'
+    assert sess.messages[0]['files'] == files and sess.messages[0]['images'] == images
     assert manager.snapshot(sess)['loaded'] is True
     assert sess.status == 'idle'

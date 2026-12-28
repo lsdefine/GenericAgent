@@ -356,21 +356,11 @@ class TestPersistAtomicNoDataLoss:
 class TestSessionContinuityAfterRestart:
     """Verify that llm_history is injected when agent is recreated (simulates bridge restart)."""
 
-    def test_stale_turn_cannot_mutate_a_reused_session(self, manager: AgentManager):
-        sess = _make_session(sid="sess-stale-turn", messages=[])
-        sess.active_turn_id = "new-turn"
-        manager.sessions[sess.id] = sess
-
-        with patch.object(manager, "make_agent") as make_agent:
-            manager.run_agent_turn(sess, "old work", turn_id="old-turn")
-
-        make_agent.assert_not_called()
-        assert sess.status == "idle"
-        assert sess.messages == []
-
-
-
-
+    def test_late_update_after_session_replacement_is_ignored(self, manager: AgentManager):
+        old = _make_session(messages=[])
+        current = manager.sessions[old.id] = _make_session(sid=old.id, messages=[])
+        manager._sync_outputs(old)
+        assert old.messages == current.messages == []
 
     def test_persist_and_reload_preserves_llm_no(self, manager: AgentManager):
         """Full cycle: persist session with llm_no, reload, verify llm_no survives."""
@@ -522,31 +512,14 @@ class TestMaintenanceGate:
 
         assert raised.value.running_sessions == ["sess-queued"]
 
-    def test_messages_reports_idle_live_thread_as_unfinished_until_joined(
-        self, manager: AgentManager, monkeypatch: pytest.MonkeyPatch
-    ):
-        release = threading.Event()
-        worker = threading.Thread(target=release.wait)
-        session = _make_session("sess-idle-live-thread")
-        session.thread = worker
+    def test_messages_reports_queued_work_before_agent_starts(self, manager: AgentManager):
+        session = _make_session()
+        session.agent = self.FakeAgent(unfinished=1)
         manager.sessions[session.id] = session
-        monkeypatch.setattr(
-            _plan_state_stub,
-            "desktop_plan_payload_from_session",
-            lambda *_args, **_kwargs: {},
-            raising=False,
-        )
-
-        worker.start()
-        try:
-            snapshot = manager.messages(session.id)
-            assert snapshot["status"] == "idle"
-            assert snapshot["hasUnfinishedWork"] is True
-        finally:
-            release.set()
-            worker.join(timeout=2)
-
-        assert worker.is_alive() is False
+        snapshot = manager.messages(session.id)
+        assert snapshot["status"] == "idle"
+        assert snapshot["hasUnfinishedWork"] is True
+        session.agent.task_queue.unfinished_tasks = 0
         assert manager.messages(session.id)["hasUnfinishedWork"] is False
 
     def test_deleted_running_session_remains_registered_until_done(
@@ -560,7 +533,6 @@ class TestMaintenanceGate:
 
         manager.delete_session(queued.id)
         assert queued.cancel_requested is True
-        assert queued.active_turn_id == ""
         assert queued.status == "cancelled"
         with pytest.raises(MaintenanceConflict) as raised:
             manager.begin_maintenance("export", lambda: [])

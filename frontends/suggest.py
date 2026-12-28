@@ -16,7 +16,7 @@ _FULL = """读取 {log_path} 尾部，从第三方视角分析用户与主 agent
 def init_full():
     from agentmain import GenericAgent
     ag = GenericAgent()
-    ag.inc_out = ag.no_print = True
+    ag.no_print = True
     ag.log_path = ag.verbose = False
     return ag
 
@@ -25,11 +25,10 @@ def _ask(ag, model, prompt):
     if len(prompt) > 2000: return ''  # GA persists long prompts to disk.
     if model is not None and ag.llm_no != model: ag.next_llm(model)
     ag.llmclient.backend.reasoning_effort = 'low'
-    dq = ag.put_task(prompt, source='controller')
+    ag.put_task(prompt, source='controller', with_queue=False)
     ag.task_queue.put('stop')  # Drain queued work, without leaving a GA thread behind.
     ag.run()
-    while 'done' not in (it := dq.get_nowait()): pass
-    return (it.get('outputs') or [it['done']])[-1]
+    return ag.all_outputs[-1]['outputs'][-1]
 
 @llmcore.silent()
 def suggest(agent, ag=None, instruction='', should_stop=None):
@@ -89,15 +88,16 @@ _LOOP = """用户的 loop 诉求：<objective>{}</objective>
 
 def predict(agent):
     mode, loop = getattr(agent, 'suggest_mode', 'off'), getattr(agent, '_loop', None)
-    if mode == 'off' or (mode == 'fast' and not getattr(agent, 'all_outputs', None)): return
-    q = getattr(agent, '_current_queue', None)  # Desktop's empty session has no GA yet.
+    def latest(): return next(reversed(getattr(agent, 'all_outputs', ())), None)
+    record = latest()
+    if mode == 'off' or (mode == 'fast' and record is None): return
     if old := getattr(agent, '_prediction', None): old.set()  # Interrupt a superseded wait.
     ticket = agent._prediction = threading.Event()
     instruction = _LOOP.format(loop) if loop else ''
     agent.suggestion = None
     def stopped():
         return agent._prediction is not ticket or (hasattr(agent, 'task_queue') and
-            (agent._current_queue is not q or not agent.task_queue.empty() or agent.stop_sig))
+            (latest() is not record or not agent.task_queue.empty() or agent.stop_sig))
     def run():
         try:
             ag = (getattr(agent, '_controller', None) or init_full()) if mode == 'full' else None
@@ -107,7 +107,7 @@ def predict(agent):
         except Exception: text = ''
         if stopped(): return
         if not loop: agent.suggestion = text
-        elif not text or text.startswith('/') or '停止循环' in text: set_loop(agent)
+        elif not text or text.startswith('/'): set_loop(agent)
         else:
             if delay: ticket.pending = (time.time() + delay, text)
             agent.suggestion = ''

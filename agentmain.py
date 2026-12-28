@@ -52,8 +52,6 @@ class GenericAgent:
         self.task_queue = queue.Queue() 
         self.updated = threading.Event()  # all_outputs changed; clear before reading
         self.is_running = False; self.stop_sig = False; self.llm_no = 0;
-        # Last task identity for Suggest: its display queue or an opaque token.
-        self._current_queue = None  
         self.inc_out = False; self.verbose = True
         self.force_non_stream = False
         logid = f'{(time.time_ns() + random.randrange(1_000_000)) % 1_000_000:06d}'
@@ -176,7 +174,7 @@ class GenericAgent:
             try:
                 with self._model_lock:
                     self.load_llm_sessions()
-                    self.is_running = True; self._current_queue = display_queue or object()  # keep per-task identity for Suggest
+                    self.is_running = True
                 if raw_query.lstrip().startswith('/'):
                     reply = queue.SimpleQueue()  # slash hooks send their result via put()
                     raw_query = self._handle_slash_cmd(raw_query, reply)
@@ -241,7 +239,7 @@ class GenericAgent:
                 if self.stop_sig: print('User aborted the task.')
                 if self.handler is not None: self.handler.code_stop_signal.append(1)
                 with self._model_lock:
-                    self.is_running = self.stop_sig = False  # keep _current_queue for final output retrieval
+                    self.is_running = self.stop_sig = False
                     try: self.load_llm_sessions()
                     except Exception as e: print(f'[ERROR] Failed to reload models: {e}')
                 self.task_queue.task_done()

@@ -104,7 +104,8 @@ def T(key): return I18N.get(LANG, I18N['zh']).get(key, key)
 def init():
     agent = GenericAgent()
     agent._ui_messages, agent._ui_task, agent._ui_last = [], None, None
-    threading.Thread(target=agent.run, daemon=True).start()
+    agent._hub_inbox = []
+    threading.Thread(target=lambda: (agent.run(), os._exit(0)), daemon=True).start()
     return agent
 
 agent = init()
@@ -331,7 +332,7 @@ def _render_usage():
 
 if not hasattr(agent, "_hub"):
     try:
-        import hub; agent._hub = hub.connect(agent, 'stapp')
+        import hub; agent._hub = hub.connect(agent, 'stapp', put_task=agent._hub_inbox.append)
     except Exception: agent._hub = None
 # Lazy history: long sessions (esp. after loop) render thousands of elements on every
 # full-app rerun → seconds of gray/RUNNING. Only render the tail unless expanded.

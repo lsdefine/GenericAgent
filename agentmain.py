@@ -281,7 +281,7 @@ if __name__ == '__main__':
     if args.nolog: agent.log_path = False
     agent.next_llm(args.llm_no)
     agent.verbose = args.verbose
-    threading.Thread(target=agent.run, daemon=True).start()
+    threading.Thread(target=(lambda: (agent.run(), os._exit(0))) if args.reflect else agent.run, daemon=True).start()
 
     histfile = args.history
     if args.task:
@@ -323,10 +323,7 @@ if __name__ == '__main__':
         print(f'[Reflect] loaded {args.reflect}' + (f' args={_extra_args}' if _extra_args else ''))
         try:
             import frontends.hub as hub
-            def _hub_put(t):
-                if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-                agent.put_task(t, source='hub', with_queue=False)
-            hub.connect(agent, f'reflect/{os.path.splitext(os.path.basename(args.reflect))[0]}', put_task=_hub_put)
+            hub.connect(agent, f'reflect/{os.path.splitext(os.path.basename(args.reflect))[0]}')
         except Exception: pass
         while True:
             if os.path.getmtime(args.reflect) != _mt:

@@ -1,6 +1,6 @@
 """GA Hub: `import hub` -> client (silent if no server); `python hub.py` -> WS server.
     hub.connect(agent, 'stapp')     # or override any hook: connect(a, n, put_task=, get_outputs=, abort=, llm=)
-    default put -> 'busy' if agent.is_running, else parks plain text in agent._hub_inbox for the UI
+    default put -> /exit stops GA; otherwise queue the task when idle
 HTTP (errors = {'error','code'} + status: offline/gone 404, busy 409, timeout 504, nosupport 501, badop 400):
     GET peers -> [{name,title,n_msgs,sig}] | {name}/messages?detail=1&sig= -> {title,tasks:[{i,input,steps:
     [{j,title,n}]}],sig} or {same:1,sig} | {name}/seg/{i}/{j}?off=N -> {content,off,n} (step bodies, tailable)
@@ -110,9 +110,7 @@ class HubClient:
             elif not c.get('on') and self._wt: self._wt.cancel(); self._wt = None
             data = {'ok': 1, 'run': run}
         elif op in self.extra_ops: data = await asyncio.to_thread(self.extra_ops[op], c)
-        after_reply = data if callable(data) else None  # deferred host action, e.g. exit after acknowledgement
-        await ws.send(json.dumps({'op': 'r', 'id': c.get('id'), 'name': self.name, 'data': {'ok': 1} if after_reply else data}, default=str))
-        if after_reply: await asyncio.to_thread(after_reply)
+        if 'id' in c: await ws.send(json.dumps({'op': 'r', 'id': c['id'], 'name': self.name, 'data': data}, default=str))
 
 _ROUTES = {'put': ('POST', 'put'), 'abort': ('POST', 'abort'), 'intervene': ('POST', 'intervene'), 'keyinfo': ('POST', 'keyinfo'),
            'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'suggest': ('POST', 'suggest'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
@@ -150,14 +148,16 @@ def serve():
 
 def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=None, llm=None, inject=None, on_ev=None, sub=(), fixed=False, extra_ops=None):
     """One line to wire a GA host: `hub.connect(agent, 'stapp')`; any hook can still be overridden.
-    Default put refuses while the agent is busy (a remote must not cut in line), else it parks
-    plain text in agent._hub_inbox; the UI feeds it through its own input entrance when idle,
-    so remote tasks behave exactly like typed ones (bubble/stream/stop). Requires a live UI tab.
+    /exit goes straight to GA; put_task only handles ordinary prompts.
     Never raises: a broken hub must not break its host."""
     def _put(text):
+        if text == '/exit':
+            agent.abort()
+            return agent.task_queue.put('exit')
         if not isinstance(text, str): return {'error': 'text must be a string', 'code': 'badop'}
         if getattr(agent, 'is_running', False): return {'error': f'peer {name} is busy', 'code': 'busy'}
-        agent._hub_inbox.append(text)   # no put_task here: the UI's unified entrance sends it
+        if put_task: return put_task(text)
+        agent.put_task(text, source='hub', with_queue=False)
     def _suggest(cmd=None):
         try: from frontends import suggest
         except ImportError: return {'error': 'Suggest unavailable', 'code': 'nosupport'} if cmd else {}
@@ -176,9 +176,8 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
     try:
         try: serve()                                   # best effort: bring up a local hub if none is listening
         except Exception: pass
-        if not hasattr(agent, '_hub_inbox'): agent._hub_inbox = []
         host_q, orig_put, orig_abort = [], getattr(agent, 'put_task', None), getattr(agent, 'abort', None)
-        agent._hub = HubClient(name or getattr(agent, 'name', 'agent'), put_task or _put,
+        agent._hub = HubClient(name or getattr(agent, 'name', 'agent'), _put,
                                get_outputs or (lambda: agent.all_outputs), abort or orig_abort,
                                llm=llm or (_llm if hasattr(agent, 'list_llms') else None),
                                inject=inject or (_inject if hasattr(agent, 'intervene') else None),
@@ -204,11 +203,7 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
 def phone_session():
     from agentmain import GenericAgent
     agent = GenericAgent()
-    def put(text):
-        if text == '/exit': return lambda: (agent.abort(), agent.task_queue.put('exit'))
-        if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-        agent.put_task(text, source='hub', with_queue=False)
-    client = connect(agent, 'phone', put_task=put)
+    client = connect(agent, 'phone')
     agent.run()
     client.close()
 
@@ -248,6 +243,9 @@ if __name__ == '__main__':
         r = await call_next(req); r.set_cookie('ga_hub_t', TOKEN, httponly=True, samesite='lax'); return r
     async def ask(name, msg, timeout=15):
         if name not in peers: return {'error': f'peer {name} offline', 'code': 'offline'}
+        if msg.get('text') == '/exit' and msg['op'] == 'put_task':  # process may exit before a reply
+            await peers[name].send_text(json.dumps(msg))
+            return {'ok': 1}
         seq[0] += 1; rid = seq[0]
         waits[rid] = fut = asyncio.get_running_loop().create_future()
         try:

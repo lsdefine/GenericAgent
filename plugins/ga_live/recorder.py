@@ -7,7 +7,7 @@
     python recorder.py silent.ts --audio none
     python recorder.py test.ts --demo --seconds 5      # synthetic, no devices
 
-Requires FFmpeg (PATH or optional imageio-ffmpeg) with the platform capture drivers.
+Requires FFmpeg (PATH or optional imageio-ffmpeg) with platform capture drivers; preview needs mjpeg, image2, tee, fifo and null.
 """
 import argparse
 import os
@@ -110,27 +110,22 @@ def command(args):
     if args.audio != 'none' and not is_stream(args.video):
         track = '0:a:0' if sys.platform == 'darwin' and not args.demo else '1:a:0'
         cmd += ['-map', track, '-c:a', 'aac', '-ac', '1', '-ar', str(AUDIO_HZ), '-b:a', '40k']
-    if args.seconds:
-        cmd += ['-t', str(args.seconds)]
+    duration = ['-t', str(args.seconds)] if args.seconds else []
     # Short GOP and immediate TS writes for readers seeking near the live edge.
     scale = (f"scale='min(iw,{MAX_EDGE})':'min(ih,{MAX_EDGE})':"
              'force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear')
     # Cameras often reject low capture rates. Drop frames before scaling instead.
     filters = scale if args.video == 'screen' else f'fps={fps},{scale}'
-    ts = ['-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts']
-    cmd += ['-vf', filters, '-pix_fmt', 'yuv420p',
+    cmd += [*duration, '-vf', filters, '-pix_fmt', 'yuv420p',
             '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-g', fps,
-            *ts, str(args.output.absolute())]
+            '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(args.output.absolute())]
     if args.preview and args.video != 'screen':
-        # Map the same input before the recording's fps filter. The minimal Mac
-        # capture build only has H.264/TS; keep these frames out of live.ts.
-        cmd += ['-map', '0:v:0', '-fpsmax', '30',
+        # A bounded FIFO drops excess previews; the null sink keeps tee alive on JPEG write errors.
+        jpg = re.sub(r"([\\'|])", r"\\\1", str(args.output.absolute().with_suffix('.jpg')))
+        cmd += ['-map', '0:v:0', *duration, '-fpsmax', '30', '-threads', '1', '-c:v', 'mjpeg',
                 '-vf', 'scale=320:360:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear',
-                '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast',
-                '-tune', 'zerolatency', '-threads', '1', '-g', '30']
-        if args.seconds:
-            cmd += ['-t', str(args.seconds)]
-        cmd += [*ts, 'pipe:1']
+                '-f', 'tee', '-fifo_options', 'queue_size=2:drop_pkts_on_overflow=1',
+                f'[f=image2:use_fifo=1:onfail=ignore:update=1:atomic_writing=1]{jpg}|[f=null]-']
     return cmd
 
 
@@ -141,7 +136,7 @@ def main():
     parser.add_argument('--video', default='screen', help='screen, camera, camera name (/dev/videoN on Linux), or HTTP(S)/RTSP(S) URL (video only)')
     parser.add_argument('--audio', default='default', help='audio input name, default, or none')
     parser.add_argument('--fps', type=int, default=5)
-    parser.add_argument('--preview', action='store_true', help='also pipe a small camera/stream preview to stdout')
+    parser.add_argument('--preview', action='store_true', help='refresh a sibling .jpg for camera/stream preview')
     parser.add_argument('--seconds', type=int, help='stop after this many seconds')
     parser.add_argument('--demo', action='store_true', help='synthetic video and tone instead of devices')
     args = parser.parse_args()
@@ -153,6 +148,8 @@ def main():
         return status
     if not args.output or args.output.suffix.lower() != '.ts':
         parser.error('specify a new .ts file')
+    if args.preview and any(args.output.with_suffix(ext).exists() for ext in ('.jpg', '.jpg.tmp')):
+        parser.error('preview already exists')
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error('output already exists or directory is missing')
     if not 1 <= args.fps <= 60 or (args.seconds is not None and args.seconds <= 0):

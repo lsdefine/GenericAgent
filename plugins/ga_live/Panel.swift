@@ -4,7 +4,6 @@ let app = NSApplication.shared
 let args = CommandLine.arguments
 guard args.count >= 2 else { exit(1) }
 let out = URL(fileURLWithPath: args[1])
-let demo = args.contains("--demo")
 
 final class StopButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -14,7 +13,7 @@ final class Panel: NSObject, NSApplicationDelegate {
     let clock = NSTextField(labelWithString: "启动中")
     let stop = StopButton(frame: NSMakeRect(81, 2, 33, 32))
     let window = NSPanel(contentRect: NSMakeRect(0, 0, 118, 36), styleMask: [.borderless,.nonactivatingPanel], backing: .buffered, defer: false)
-    let preview = args.contains("--camera") ? NSImageView() : nil
+    let preview = args.contains("--preview") ? NSImageView() : nil
     let thumbnail = out.deletingPathExtension().appendingPathExtension("jpg")
     var lastFrame: Date?
     var started: Date?
@@ -27,7 +26,7 @@ final class Panel: NSObject, NSApplicationDelegate {
         let view = window.contentView!; view.wantsLayer = true
         view.layer?.backgroundColor = NSColor(white:0.08,alpha:0.9).cgColor; view.layer?.cornerRadius = 18
         dot.wantsLayer = true; dot.layer?.cornerRadius = 4
-        dot.layer?.backgroundColor = (demo ? NSColor.systemTeal : NSColor.systemRed).cgColor
+        dot.layer?.backgroundColor = (args.contains("--demo") ? NSColor.systemTeal : NSColor.systemRed).cgColor
         clock.font = .monospacedDigitSystemFont(ofSize:13,weight:.semibold); clock.textColor = .white
         clock.frame = NSMakeRect(26,9,56,18); clock.alignment = .center
         stop.isBordered = false; stop.title = ""; stop.image = NSImage(systemSymbolName:"stop.circle.fill",accessibilityDescription:"停止并退出")
@@ -37,14 +36,11 @@ final class Panel: NSObject, NSApplicationDelegate {
         if let preview {
             preview.wantsLayer = true; preview.layer?.cornerRadius = 12; preview.layer?.masksToBounds = true
             view.addSubview(preview)
-        }
-        window.orderFrontRegardless()
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.tick() }
-        if preview != nil {
-            // Sample the latest atomic replacement, never queue stale frames.
             let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in self.refreshPreview() }
             RunLoop.main.add(timer, forMode: .common)
         }
+        window.orderFrontRegardless()
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.tick() }
     }
     // stdout is the recorder's control pipe. Stop even if the host exits abruptly.
     func applicationWillTerminate(_ note: Notification) {

@@ -10,7 +10,4 @@ if __name__ == '__main__':
     PANEL.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(['swiftc', Path(__file__).with_name('Panel.swift'), '-o', PANEL], check=True)
     if len(sys.argv) > 1:
-        source = Path(sys.argv[1]).resolve()
-        target = PANEL.with_name('ffmpeg').resolve()
-        if source != target:
-            shutil.copy2(source, target)
+        shutil.copy2(sys.argv[1], PANEL.with_name('ffmpeg'))

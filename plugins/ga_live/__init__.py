@@ -188,6 +188,23 @@ def attach(handler, *, video='screen', audio='default', demo=False):
         if hooks.get(key) is turn_end: hooks.pop(key, None)
         done.set()
 
+    def relay(preview):
+        # Always drain the recorder, even if the decoder stalls or exits. A
+        # congested preview can resync at the next TS headers and keyframe.
+        sink = preview.stdin if preview else None
+        with proc.stdout as source:
+            while data := source.read1(65536):
+                if sink is None: continue
+                try:
+                    while data:
+                        data = data[os.write(sink.fileno(), data):]
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    sink.close()
+                    sink = None
+        if sink: sink.close()
+
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
         preview = None
@@ -198,37 +215,33 @@ def attach(handler, *, video='screen', audio='default', demo=False):
                     ffmpeg, '-nostdin', '-loglevel', 'quiet', '-analyzeduration', '100000',
                     '-threads', '1', '-f', 'mpegts', '-i', 'pipe:0', '-fps_mode', 'passthrough',
                     '-threads', '1', '-update', '1', '-atomic_writing', '1', str(thumb)],
-                    stdin=proc.stdout)
+                    stdin=subprocess.PIPE)
+                os.set_blocking(preview.stdin.fileno(), False)
             except OSError:
-                pass
+                if preview:
+                    preview.kill()
+                    preview.wait()
+            threading.Thread(target=relay, args=(preview,), name='ga_live_preview', daemon=True).start()
         while not handler.code_stop_signal and not done.wait(0.25):
             if proc.poll() is not None or (panel and panel.poll() is not None): break
-            if proc.stdout and (preview is None or preview.poll() is not None):
-                # Keep the pipe open and drained if the optional decoder failed.
-                os.set_blocking(proc.stdout.fileno(), False)
-                while proc.stdout.read(65536): pass
         if proc.poll() is None:
-            try:
-                # Do not use communicate(): it would read proc.stdout while the
-                # optional preview decoder is consuming that same pipe.
-                if proc.stdin:
-                    proc.stdin.write(b'q\n')
-                    proc.stdin.close()
-                proc.wait(timeout=5)
-            except (BrokenPipeError, OSError):
-                proc.wait()
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-        if proc.stdin:
-            proc.stdin.close()
-        if proc.stdout: proc.stdout.close()
+            try: proc.stdin.write(b'q\n')
+            except OSError: pass
+        try: proc.stdin.close()
+        except OSError: pass
+        try: proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
         if panel and panel.poll() is None:
             panel.terminate()
             panel.wait()
         if preview:
             preview.terminate()
-            preview.wait()
+            try: preview.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                preview.kill()
+                preview.wait()
             try: thumb.unlink(missing_ok=True)
             except OSError: pass
         # Keep the tail for the next turn unless the task itself was cancelled.

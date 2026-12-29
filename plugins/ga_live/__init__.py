@@ -135,15 +135,18 @@ def _launch(path, audio, demo, video):
             raise RuntimeError('Run python plugins/ga_live/mac.py [/path/to/ffmpeg-9.1] first')
         if not recorder.is_stream(video):  # bundled capture build has no network protocols
             env['PATH'] = str(PANEL.parent) + os.pathsep + env.get('PATH', '')
+    preview = sys.platform == 'darwin' and video != 'screen'
+    if preview: cmd.append('--preview')
     with path.with_suffix('.log').open('wb') as log:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log, env=env,
+                                stdout=subprocess.PIPE if preview else None,
                                 creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     panel = None
     if sys.platform == 'darwin':
         # Both GA and the stop button can write q directly to FFmpeg's stdin.
         try:
             flags = ['--demo'] if demo else []
-            if video != 'screen': flags.append('--camera')
+            if preview: flags.append('--camera')
             panel = subprocess.Popen([PANEL, path] + flags,
                                      stdin=subprocess.DEVNULL, stdout=proc.stdin)
         except OSError:
@@ -188,25 +191,38 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
         preview = None
-        thumb = path.with_suffix('.jpg') if panel and video != 'screen' else None
+        thumb = path.with_suffix('.jpg')
+        if proc.stdout:
+            try:
+                preview = subprocess.Popen([
+                    ffmpeg, '-nostdin', '-loglevel', 'quiet', '-analyzeduration', '100000',
+                    '-threads', '1', '-f', 'mpegts', '-i', 'pipe:0', '-fps_mode', 'passthrough',
+                    '-threads', '1', '-update', '1', '-atomic_writing', '1', str(thumb)],
+                    stdin=proc.stdout)
+            except OSError:
+                pass
         while not handler.code_stop_signal and not done.wait(0.25):
             if proc.poll() is not None or (panel and panel.poll() is not None): break
-            if thumb and preview is None and path.exists():
-                # Follow the recording, not the device. Replace one thumbnail atomically.
-                try:
-                    preview = subprocess.Popen([
-                        ffmpeg, '-nostdin', '-loglevel', 'quiet', '-follow', '1',
-                        '-rw_timeout', '5000000', '-analyzeduration', '100000', '-threads', '1',
-                        '-f', 'mpegts', '-i', str(path), '-map', '0:v:0', '-fps_mode', 'passthrough',
-                        '-vf', 'scale=320:360:force_original_aspect_ratio=decrease',
-                        '-update', '1', '-atomic_writing', '1', str(thumb)])
-                except OSError:
-                    thumb = None  # Preview is optional; keep recording.
+            if proc.stdout and (preview is None or preview.poll() is not None):
+                # Keep the pipe open and drained if the optional decoder failed.
+                os.set_blocking(proc.stdout.fileno(), False)
+                while proc.stdout.read(65536): pass
         if proc.poll() is None:
-            try: proc.communicate(b'q\n', timeout=5)
+            try:
+                # Do not use communicate(): it would read proc.stdout while the
+                # optional preview decoder is consuming that same pipe.
+                if proc.stdin:
+                    proc.stdin.write(b'q\n')
+                    proc.stdin.close()
+                proc.wait(timeout=5)
+            except (BrokenPipeError, OSError):
+                proc.wait()
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait()
+        if proc.stdin:
+            proc.stdin.close()
+        if proc.stdout: proc.stdout.close()
         if panel and panel.poll() is None:
             panel.terminate()
             panel.wait()

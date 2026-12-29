@@ -117,9 +117,21 @@ def command(args):
              'force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear')
     # Cameras often reject low capture rates. Drop frames before scaling instead.
     filters = scale if args.video == 'screen' else f'fps={fps},{scale}'
-    return cmd + ['-vf', filters, '-pix_fmt', 'yuv420p',
-                  '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-g', fps,
-                  '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(args.output.absolute())]
+    ts = ['-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts']
+    cmd += ['-vf', filters, '-pix_fmt', 'yuv420p',
+            '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency', '-crf', '23', '-g', fps,
+            *ts, str(args.output.absolute())]
+    if args.preview and args.video != 'screen':
+        # Map the same input before the recording's fps filter. The minimal Mac
+        # capture build only has H.264/TS; keep these frames out of live.ts.
+        cmd += ['-map', '0:v:0', '-fpsmax', '30',
+                '-vf', 'scale=320:360:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear',
+                '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'ultrafast',
+                '-tune', 'zerolatency', '-threads', '1', '-g', '30']
+        if args.seconds:
+            cmd += ['-t', str(args.seconds)]
+        cmd += [*ts, 'pipe:1']
+    return cmd
 
 
 def main():
@@ -129,6 +141,7 @@ def main():
     parser.add_argument('--video', default='screen', help='screen, camera, camera name (/dev/videoN on Linux), or HTTP(S)/RTSP(S) URL (video only)')
     parser.add_argument('--audio', default='default', help='audio input name, default, or none')
     parser.add_argument('--fps', type=int, default=5)
+    parser.add_argument('--preview', action='store_true', help='also pipe a small camera/stream preview to stdout')
     parser.add_argument('--seconds', type=int, help='stop after this many seconds')
     parser.add_argument('--demo', action='store_true', help='synthetic video and tone instead of devices')
     args = parser.parse_args()

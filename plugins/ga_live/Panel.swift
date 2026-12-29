@@ -15,6 +15,8 @@ final class Panel: NSObject, NSApplicationDelegate {
     let stop = StopButton(frame: NSMakeRect(81, 2, 33, 32))
     let window = NSPanel(contentRect: NSMakeRect(0, 0, 118, 36), styleMask: [.borderless,.nonactivatingPanel], backing: .buffered, defer: false)
     let preview = args.contains("--camera") ? NSImageView() : nil
+    let thumbnail = out.deletingPathExtension().appendingPathExtension("jpg")
+    var lastFrame: Date?
     var started: Date?
     func applicationDidFinishLaunching(_ note: Notification) {
         let screen = NSScreen.screens[0].visibleFrame
@@ -37,7 +39,12 @@ final class Panel: NSObject, NSApplicationDelegate {
             view.addSubview(preview)
         }
         window.orderFrontRegardless()
-        Timer.scheduledTimer(withTimeInterval: preview == nil ? 0.5 : 0.2, repeats: true) { _ in self.tick() }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { _ in self.tick() }
+        if preview != nil {
+            // Sample the latest atomic replacement, never queue stale frames.
+            let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in self.refreshPreview() }
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
     // stdout is the recorder's control pipe. Stop even if the host exits abruptly.
     func applicationWillTerminate(_ note: Notification) {
@@ -46,22 +53,26 @@ final class Panel: NSObject, NSApplicationDelegate {
     func tick() {
         if getppid() == 1 { return app.terminate(nil) }
         guard let size = try? out.resourceValues(forKeys:[.fileSizeKey]).fileSize, size > 0 else { return }
-        if let preview, let image = NSImage(contentsOf: out.deletingPathExtension().appendingPathExtension("jpg")) {
-            if preview.image == nil {
-                // Expand down and left, keeping the stop button in place.
-                let size = NSSize(width: image.size.width / 2, height: image.size.height / 2)
-                let w = max(118, size.width + 12), h = size.height + 42
-                let frame = window.frame
-                window.setFrame(NSMakeRect(frame.maxX-w, frame.maxY-h, w, h), display: false)
-                for v in [dot, clock, stop] { v.frame.origin.y += h - 36 }
-                stop.frame.origin.x = w - 37; clock.frame.size.width = w - 62
-                preview.frame = NSRect(origin: NSPoint(x:(w-size.width)/2, y:6), size:size)
-            }
-            preview.image = image
-        }
         if started == nil { started = Date() }
         let t = Int(-started!.timeIntervalSinceNow)
         clock.stringValue = String(format:"%02d:%02d", t/60, t%60)
+    }
+    func refreshPreview() {
+        guard let preview,
+              let stamp = try? FileManager.default.attributesOfItem(atPath: thumbnail.path)[.modificationDate] as? Date,
+              stamp != lastFrame, let image = NSImage(contentsOf: thumbnail) else { return }
+        lastFrame = stamp
+        if preview.image == nil {
+            // Expand down and left, keeping the stop button in place.
+            let size = NSSize(width: image.size.width / 2, height: image.size.height / 2)
+            let w = max(118, size.width + 12), h = size.height + 42
+            let frame = window.frame
+            window.setFrame(NSMakeRect(frame.maxX-w, frame.maxY-h, w, h), display: false)
+            for v in [dot, clock, stop] { v.frame.origin.y += h - 36 }
+            stop.frame.origin.x = w - 37; clock.frame.size.width = w - 62
+            preview.frame = NSRect(origin: NSPoint(x:(w-size.width)/2, y:6), size:size)
+        }
+        preview.image = image
     }
 }
 let control = Panel()

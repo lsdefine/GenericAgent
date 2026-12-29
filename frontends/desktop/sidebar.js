@@ -30,18 +30,18 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
     e.preventDefault();
     if (e.key === 'Enter') confirmRename(); else setRenameValue(null);
   }
-  function item(icon, label, act, type) {
-    return h(Dropdown.Item, {type, onClick: () => { setMenuOpen(false); act(); }},
+  function item(icon, label, act) {
+    return h(Dropdown.Item, {onClick: () => { setMenuOpen(false); act(); }},
       h(Codicon, {name:icon, size:'0.875rem'}), h('span', null, t(label)));
   }
   const menu = h(Dropdown.Menu, {className:'ga-session-menu'},
     item('edit', 'session.rename', () => setRenameValue(session.title || '')),
     item('pin', session.pinned ? 'session.unpin' : 'session.pin', () =>
-      setTimeout(() => actions.pinSession(session.id, !session.pinned), 0)),
-    item('trash', 'session.delete', () => setTimeout(() => Modal.confirm({
-      title:t('session.delete'), content:t('session.deleteConfirm'), okType:'danger',
-      onOk:() => actions.deleteSession(session.id)
-    }), 0), 'danger'));
+      setTimeout(() => actions.pinSession(session.id, !session.pinned), 0)));
+  const confirmClose = () => Modal.confirm({
+    title:t('session.delete'), content:t('session.deleteConfirm'), okType:'danger',
+    onOk:() => actions.deleteSession(session.id)
+  });
   return h(
     "div",
     {
@@ -69,26 +69,11 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
         onClick: (e) => e.stopPropagation(),
         onMouseDown: (e) => e.stopPropagation()
       },
-      h(
-        Dropdown,
-        {
-          trigger: "click",
-          position: "bottomRight",
-          visible: menuOpen,
-          onVisibleChange: setMenuOpen,
-          render: menu
-        },
-        h(
-          "button",
-          {
-            type: "button",
-            className: "ga-session-actions-btn",
-            onClick: (e) => e.stopPropagation(),
-            "aria-label": "Session actions"
-          },
-          h(Codicon, { name: "kebab-vertical", size: "0.875rem" })
-        )
-      )
+      h(Dropdown, { trigger:'click', position:'bottomRight', visible:menuOpen, onVisibleChange:setMenuOpen, render:menu },
+        h('button', { type:'button', className:'ga-session-actions-btn', 'aria-label':'Session actions' },
+          h(Codicon, { name:'kebab-vertical', size:'0.875rem' }))),
+      h('button', { type:'button', className:'ga-session-actions-btn', title:t('session.delete'),
+        'aria-label':t('session.delete'), onClick:confirmClose }, '×')
     ))
   );
 }
@@ -537,14 +522,20 @@ function Sidebar({ runtime, actions, state, t, lang }) {
   const { navigate: setPage, newSession: handleNewSession, selectSession: handleSelectSession, openSettings } = actions;
   const [sessionsOpen, setSessionsOpen] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
-  const sorted = [...sessions].sort((a, b) => {
-    if (a.pinned && !b.pinned) return -1;
-    if (!a.pinned && b.pinned) return 1;
-    const ta = Number(a.updatedAt || a.createdAt || 0);
-    const tb = Number(b.updatedAt || b.createdAt || 0);
-    return tb - ta;
+  const [olderOpen, setOlderOpen] = useState(false);
+  const query = searchQuery.trim().toLowerCase();
+  const time = s => Number(s.updatedAt || s.createdAt || 0);
+  const sorted = [...sessions].sort((a,b) => time(b) - time(a));
+  const visible = [], older = [];
+  sorted.forEach((s, i) => {
+    if (query && !s.title.toLowerCase().includes(query)) return;
+    if (query || i < 15 || s.pinned || s.loaded || runningSessions.has(s.id) || s.id === activeSessionId) visible.push(s);
+    else older.push(s);
   });
-  const filtered = searchQuery.trim() ? sorted.filter((s) => s.title.toLowerCase().includes(searchQuery.trim().toLowerCase())) : sorted;
+  visible.sort((a,b) => Number(!!b.pinned) - Number(!!a.pinned));
+  const row = s => h(SessionRow, { runtime, actions, t, key:s.id, session:s,
+    isActive:activePage === 'chat' && s.id === activeSessionId,
+    isWorking:runningSessions.has(s.id), onClick:() => handleSelectSession(s.id) });
   const nav = NAV_ITEMS.map(([key,icon]) => {
     const active = key !== 'chat' && activePage === key;
     return h('button', {key, type:'button', className:'ga-nav-btn'+(active?' active':''),
@@ -571,19 +562,12 @@ function Sidebar({ runtime, actions, state, t, lang }) {
       onToggle: setSessionsOpen,
       onAction: handleNewSession
     }
-  ), h("div", { className: "ga-session-section" }, (searchQuery || sessionsOpen) && (filtered.length === 0 ? h("div", { className: "ga-session-empty" }, h("p", null, searchQuery ? t("search.noResults") : t("conv.emptyList"))) : h("div", { className: "ga-session-list" }, filtered.map((s) => h(
-    SessionRow,
-    {
-      runtime,
-      actions,
-      t,
-      key: s.id,
-      session: s,
-      isActive: activePage === "chat" && s.id === activeSessionId,
-      isWorking: runningSessions.has(s.id),
-      onClick: () => handleSelectSession(s.id)
-    }
-  )))), h(RemoteList,{runtime,actions,state,lang,search:searchQuery})), h("div", { className: "ga-sidebar-footer" }, h(
+  ), h('div', { className:'ga-session-section' }, (query || sessionsOpen) && (visible.length ?
+    h('div', { className:'ga-session-list' }, visible.map(row),
+      older.length > 0 && h(SessionSectionHeader, { runtime, label:lang === 'zh' ? '更早的会话' : 'Older sessions',
+        count:older.length, open:olderOpen, onToggle:setOlderOpen }), olderOpen && older.map(row)) :
+    h('div', { className:'ga-session-empty' }, h('p', null, t(query ? 'search.noResults' : 'conv.emptyList')))),
+    h(RemoteList,{runtime,actions,state,lang,search:searchQuery})), h("div", { className: "ga-sidebar-footer" }, h(
     "button",
     {
       type: "button",

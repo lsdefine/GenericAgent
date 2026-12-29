@@ -251,7 +251,6 @@ class Session:
     partial: Optional[dict] = None
     status: str = "idle"  # idle|running|error|cancelled
     agent: Any = None
-    pending_restore: bool = False  # Only records read back from storage await restoration.
     cancel_requested: bool = False
     last_error: str = ""
     pinned: bool = False
@@ -318,15 +317,14 @@ def _sanitize_desktop_plan_path(session_id: str, plan_path: str) -> str:
 
 class AgentManager:
     def __init__(self):
-        self.lock = threading.RLock()
+        self.lock = threading.Condition()
         self.ga_root = str(DEFAULT_GA_ROOT)
         self.config: Dict[str, Any] = {}
         self.sessions: Dict[str, Session] = {}
-        self._retired_sessions: Dict[str, Session] = {}
+        self._closing: Set[str] = set()
         self._maintenance_token: Optional[str] = None
         self._maintenance_kind: Optional[str] = None
         self._shutdown_requested = False
-        self.active_session_id: Optional[str] = None
         self._sessions_dir = Path(self.ga_root) / "temp" / "desktop_sessions"
         # Legacy monolithic store; migrated into _sessions_dir on first load, then retired.
         self._sessions_file = Path(self.ga_root) / "temp" / "desktop_sessions.json"
@@ -360,20 +358,8 @@ class AgentManager:
         return session.status == "running" or unfinished > 0 or agent_running
 
     def _running_session_ids_locked(self) -> List[str]:
-        retired_sessions = getattr(self, "_retired_sessions", {})
-        self._retired_sessions = retired_sessions
-        for sid, retired in list(retired_sessions.items()):
-            if not self._session_has_unfinished_work(retired):
-                retired_sessions.pop(sid, None)
-        running = [
-            sid for sid, session in self.sessions.items()
-            if self._session_has_unfinished_work(session)
-        ]
-        running.extend(
-            sid for sid, session in retired_sessions.items()
-            if self._session_has_unfinished_work(session)
-        )
-        return sorted(set(running))
+        running = {sid for sid, s in self.sessions.items() if self._session_has_unfinished_work(s)}
+        return sorted(running | self._closing)
 
     def _assert_mutation_allowed_locked(self) -> None:
         if getattr(self, "_shutdown_requested", False):
@@ -414,10 +400,10 @@ class AgentManager:
                 raise RuntimeError("maintenance token does not own the active gate")
             self._maintenance_token = None
             self._maintenance_kind = None
+            self.lock.notify_all()
 
     def _persist_session(self, s: "Session", *, strict: bool = False):
-        """Write a single session file. Cost is O(one session), independent of how many
-        sessions exist — this is the fix for the monolithic-file scaling problem."""
+        if not s.has_content: return
         tmp = self._sessions_dir / f"{s.id}.json.tmp"
         try:
             self._sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -458,8 +444,7 @@ class AgentManager:
                        plan_path=_sanitize_desktop_plan_path(item["id"], item["plan_path"]),
                        llm_no=item["llm_no"],
                        first_message=meta["first_message"], first_message_at=meta["first_message_at"],
-                       log_refs=meta["log_refs"], has_content=meta["has_content"],
-                       pending_restore=True)
+                       log_refs=meta["log_refs"], has_content=meta["has_content"])
 
     def _load_sessions(self):
         # New format: one file per session under temp/desktop_sessions/.
@@ -701,9 +686,15 @@ class AgentManager:
             agent.suggest_mode = getattr(sess, "suggest_mode", "off")
             agent.verbose = True
             sess.agent = agent
-            sess.pending_restore = False
             agent.updated = _BridgeEvent(lambda: self._sync_outputs(sess))
-            threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
+            def run():
+                agent.run()
+                with self.lock:
+                    self._closing.discard(sess.id)
+                    self.lock.wait_for(lambda: self._maintenance_token is None)
+                    if self.sessions.get(sess.id) is sess:
+                        self.delete_session(sess.id, exited=True)
+            threading.Thread(target=run, daemon=True, name=f"GA-{sess.id}").start()
             from frontends import hub
             hub.connect(agent, f"desktop-{sess.id}",
                         put_task=lambda text: self._hub_command(sess, "put", text),
@@ -885,7 +876,7 @@ class AgentManager:
             "title": sess.title,
             "cwd": sess.cwd,
             "status": sess.status,
-            "loaded": not sess.pending_restore,
+            "loaded": sess.agent is not None,
             "createdAt": sess.created_at,
             "updatedAt": sess.updated_at,
             "lastError": sess.last_error,
@@ -916,14 +907,12 @@ class AgentManager:
         self._persist_session(sess)
         return msg
 
-    def create_session(self, cwd: Optional[str] = None) -> Session:
+    def create_session(self, cwd: Optional[str] = None, llm_no=None) -> Session:
         sid = "sess-" + uuid.uuid4().hex[:12]
-        sess = Session(id=sid, cwd=str(cwd or self.ga_root))
+        sess = Session(id=sid, cwd=str(cwd or self.ga_root), llm_no=llm_no)
         with self.mutation():
             self.sessions[sid] = sess
-            self.active_session_id = sid
             emit_session_state(sess, "created")
-            self._persist_session(sess)
         return sess
 
     def get_session(self, sid: str) -> Session:
@@ -933,39 +922,26 @@ class AgentManager:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
             return sess
 
-    def delete_session(self, sid: str) -> dict:
+    def delete_session(self, sid: str, *, exited=False) -> dict:
         with self.mutation():
             sess = self.sessions.pop(sid, None)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            if self.active_session_id == sid:
-                self.active_session_id = next(iter(self.sessions), None)
-            # Retire the turn identity before aborting so a late runner cannot
-            # persist and resurrect the deleted session file.
-            sess.cancel_requested = self._session_has_unfinished_work(sess)
-            sess.running_llm_no = sess.running_model = None
             sess.status = "cancelled"
-            sess.partial = None
-            if getattr(sess.agent, '_loop', None):
+            if agent := sess.agent:
                 from frontends import suggest
-                suggest.set_loop(sess.agent)
-            if sess.agent and hasattr(sess.agent, "abort"):
-                with contextlib.suppress(Exception):
-                    sess.agent.abort()
-            peer = getattr(sess.agent, "_hub", None)
-            if peer:
-                peer.close()
-            if self._session_has_unfinished_work(sess):
-                self._retired_sessions[sid] = sess
+                suggest.set_loop(agent)
+                if not exited:
+                    self._closing.add(sid)
+                    with contextlib.suppress(Exception):
+                        agent.abort()
+                    agent.task_queue.put('exit')
+                if peer := getattr(agent, "_hub", None):
+                    peer.close()
             emit_session_state(sess, "closed")
             self._delete_session_file(sid)
             _purge_session_uploads(sid)
         return {"ok": True, "sessionId": sid}
-
-    def ensure_agent(self, sess):
-        if sess.agent is None:
-            if sess.pending_restore: self.restore_context(sess.id)
-            else: self.make_agent(sess)
 
     def submit_prompt(self, sid: str, prompt: Any, images: Optional[list] = None, display: Optional[str] = None, files_meta: Optional[list] = None, image_metas: Optional[list] = None) -> dict:
         prompt, image_ids = normalize_prompt(prompt, images)
@@ -983,7 +959,7 @@ class AgentManager:
             if self._session_has_unfinished_work(sess):
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
             empty = _consume_e2e_next_turn() == "empty"
-            if not empty: self.ensure_agent(sess)
+            if not empty and sess.agent is None: self.restore_context(sid)
             extra = {}
             if image_ids:
                 extra["image_ids"] = image_ids
@@ -1131,10 +1107,8 @@ class AgentManager:
     def restore_context(self, sid: str) -> dict:
         # Serialize publication with mutations: concurrent clicks cannot create duplicate GAs.
         with self.mutation():
-            sess = self.sessions.get(sid)
-            if not sess:
-                raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}), content_type="application/json")
-            if not sess.pending_restore:
+            sess = self.get_session(sid)
+            if sess.agent is not None:
                 return {"ok": True, "sessionId": sid, "restored": False, "loaded": True}
             try:
                 self.make_agent(sess)
@@ -1926,7 +1900,6 @@ async def status_handler(request):
         "gaRoot": manager.ga_root,
         "mykeyPath": manager.mykey_path,
         "sessionCount": len(manager.sessions),
-        "activeSessionId": manager.active_session_id,
         "maintenance": getattr(manager, "_maintenance_kind", None),
         "ws": "/ws",
         "transport": {"http": True, "wsEventsOnly": True},
@@ -2069,13 +2042,13 @@ async def mixin_order_handler(request):
 async def list_sessions_handler(request):
     with manager.lock:
         sessions = [manager.snapshot(s, include_messages=False)
-                    for s in manager.sessions.values() if _is_desktop_session_id(s.id)]
-    return json_ok({"sessions": sessions, "activeSessionId": manager.active_session_id})
+                    for s in manager.sessions.values() if s.has_content and _is_desktop_session_id(s.id)]
+    return json_ok({"sessions": sessions})
 
 
 async def new_session_handler(request):
     data = await read_json(request)
-    sess = manager.create_session(cwd=data.get("cwd") or data.get("path"))
+    sess = manager.create_session(cwd=data.get("cwd") or data.get("path"), llm_no=data.get("llmNo"))
     return json_ok({"ok": True, "sessionId": sess.id, "session": manager.snapshot(sess)}, status=201)
 
 
@@ -2155,7 +2128,7 @@ async def session_suggest_handler(request):
     cmd = await read_json(request)
     with manager.mutation():
         sess = Session(id=sid) if sid == 'new' else manager.get_session(sid)
-        if sid != 'new' and isinstance(cmd.get('loop'), str): manager.ensure_agent(sess)
+        if sid != 'new' and isinstance(cmd.get('loop'), str): manager.restore_context(sid)
         agent = sess.agent or sess
         if cmd.get('init') in ('fast', 'full'): agent.suggest_mode = cmd['init']
         if 'mode' in cmd or 'loop' in cmd:

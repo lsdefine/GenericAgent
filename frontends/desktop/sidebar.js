@@ -30,18 +30,17 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
     e.preventDefault();
     if (e.key === 'Enter') confirmRename(); else setRenameValue(null);
   }
-  function item(icon, label, act) {
-    return h(Dropdown.Item, {onClick: () => { setMenuOpen(false); act(); }},
+  function item(icon, label, act, type) {
+    return h(Dropdown.Item, {type, onClick: () => { setMenuOpen(false); setTimeout(act, 0); }},
       h(Codicon, {name:icon, size:'0.875rem'}), h('span', null, t(label)));
   }
   const menu = h(Dropdown.Menu, {className:'ga-session-menu'},
     item('edit', 'session.rename', () => setRenameValue(session.title || '')),
-    item('pin', session.pinned ? 'session.unpin' : 'session.pin', () =>
-      setTimeout(() => actions.pinSession(session.id, !session.pinned), 0)));
-  const confirmClose = () => Modal.confirm({
-    title:t('session.delete'), content:t('session.deleteConfirm'), okType:'danger',
-    onOk:() => actions.deleteSession(session.id)
-  });
+    item('pin', session.pinned ? 'session.unpin' : 'session.pin', () => actions.pinSession(session.id, !session.pinned)),
+    item('trash', 'session.delete', () => Modal.confirm({
+      title:t('session.delete'), content:t('session.deleteConfirm'), okType:'danger',
+      onOk:() => actions.deleteSession(session.id)
+    }), 'danger'));
   return h(
     "div",
     {
@@ -71,9 +70,7 @@ function SessionRow({ runtime, actions, t, session, isActive, isWorking, onClick
       },
       h(Dropdown, { trigger:'click', position:'bottomRight', visible:menuOpen, onVisibleChange:setMenuOpen, render:menu },
         h('button', { type:'button', className:'ga-session-actions-btn', 'aria-label':'Session actions' },
-          h(Codicon, { name:'kebab-vertical', size:'0.875rem' }))),
-      h('button', { type:'button', className:'ga-session-actions-btn', title:t('session.delete'),
-        'aria-label':t('session.delete'), onClick:confirmClose }, '×')
+          h(Codicon, { name:'kebab-vertical', size:'0.875rem' })))
     ))
   );
 }

@@ -176,7 +176,7 @@
 }
 
 .ga-session-item:hover .ga-session-content {
-  padding-right: 66px;
+  padding-right: 48px;
 }
 
 .ga-status-dot {
@@ -226,7 +226,7 @@
 
 .ga-session-age {
   position: absolute;
-  right: 42px;
+  right: 24px;
   top: 50%;
   transform: translateY(-50%);
   font-size: 0.625rem;

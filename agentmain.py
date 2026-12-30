@@ -261,13 +261,16 @@ if __name__ == '__main__':
     parser.add_argument('--nobg', action='store_true')
     parser.add_argument('--nolog', action='store_true')
     parser.add_argument('--no-user-tools', action='store_true')
+    parser.add_argument('--log_path', help=argparse.SUPPRESS)
+    parser.add_argument('--exit_after', type=int, default=600, help=argparse.SUPPRESS)
+    parser.add_argument('--cleanup', action='store_true', help=argparse.SUPPRESS)
     args, _unknown = parser.parse_known_args()
     _extra_args = dict(zip([k.lstrip('-') for k in _unknown[::2]], _unknown[1::2])) if _unknown else {}
 
     if (args.func or args.task) and not args.nobg:
         import subprocess, platform
         cmd = [sys.executable, os.path.abspath(__file__)] + [a for a in sys.argv[1:]] + ['--nobg']
-        if args.task:
+        if args.task and not args.cleanup:
             d = os.path.join(script_dir, f'temp/{args.task}'); os.makedirs(d, exist_ok=True)
             out = open(os.path.join(d, 'stdout.log'), 'w', encoding='utf-8')
             err = open(os.path.join(d, 'stderr.log'), 'w', encoding='utf-8')
@@ -278,7 +281,7 @@ if __name__ == '__main__':
         print('PID:', p.pid); sys.exit(0)
 
     agent = GenericAgent()
-    if args.nolog: agent.log_path = False
+    agent.log_path = False if args.nolog else args.log_path or agent.log_path
     agent.next_llm(args.llm_no)
     agent.verbose = args.verbose
     threading.Thread(target=(lambda: (agent.run(), os._exit(0))) if args.reflect else agent.run, daemon=True).start()
@@ -288,7 +291,7 @@ if __name__ == '__main__':
         agent.task_dir = d = os.path.join(script_dir, f'temp/{args.task}'); nround = ''
         infile = os.path.join(d, 'input.txt'); outfile = f'{d}/output{nround}.txt'
         if args.input:
-            os.makedirs(d, exist_ok=True)
+            os.makedirs(d, exist_ok=not args.cleanup)
             [os.remove(f) for f in glob.glob(os.path.join(d, 'output*.txt'))]
             with open(infile, 'w', encoding='utf-8') as f: f.write(args.input)
         histfile = histfile or os.path.join(d, '_history.json')
@@ -307,12 +310,14 @@ if __name__ == '__main__':
             with open(outfile, 'w', encoding='utf-8') as f: f.write(item['done'] + '\n\n[ROUND END]\n')
             if not args.task: break
             consume_file(d, '_stop')  # 已经成功停下来了，避免打断下次reply
-            for _ in range(300):  # 等reply.txt，10分钟超时
-                time.sleep(2)
+            for _ in range(args.exit_after):
+                time.sleep(1)
                 if (raw := consume_file(d, 'reply.txt')): break
             else: break
             nround = nround + 1 if isinstance(nround, int) else 1
             outfile = f'{d}/output{nround}.txt'
+        if args.task and args.cleanup and args.input and all(re.fullmatch(r'(input|output[0-9]*)\.txt', f) and os.path.isfile(os.path.join(d, f)) for f in os.listdir(d)):
+            import shutil; shutil.rmtree(d)
     elif args.reflect:
         import importlib.util
         spec = importlib.util.spec_from_file_location('reflect_script', args.reflect)

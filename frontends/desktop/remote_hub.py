@@ -148,11 +148,14 @@ class RemoteDirectory:
         if not valid_peer_name(name):
             raise web.HTTPBadRequest()
         payload = {}
-        if op == 'put':
-            text, key = body.get('text'), body.get('ikey')
-            if not isinstance(text, str) or not text.strip() or len(text)>65536 or not isinstance(key,str) or not 1<=len(key)<=96:
-                raise web.HTTPBadRequest()
-            payload = {'text':text, 'ikey':key}
+        if op in ('put', 'intervene'):
+            text = body.get('text')
+            if not isinstance(text, str) or not text.strip() or len(text)>65536: raise web.HTTPBadRequest()
+            payload = {'text':text}
+            if op == 'put':
+                key = body.get('ikey')
+                if not isinstance(key, str) or not 1<=len(key)<=96: raise web.HTTPBadRequest()
+                payload['ikey'] = key
         elif op == 'llm':
             no = body.get('no')
             if type(no) is not int or no < 0: raise web.HTTPBadRequest()
@@ -164,7 +167,7 @@ class RemoteDirectory:
         elif op != 'abort': raise web.HTTPNotFound()
         row = (await self.inventory()).get(name)
         if row is None: return web.json_response({'error':'offline'}, status=409)
-        if op not in row['caps']: return web.json_response({'error':'unsupported'}, status=403)
+        if ('inject' if op == 'intervene' else op) not in row['caps']: return web.json_response({'error':'unsupported'}, status=403)
         if op == 'llm' and row.get('run'): return web.json_response({'error':'busy'}, status=409)
         try:
             reply = await self._request('POST', f'{quote(name, safe="")}/{op}', json=payload)
@@ -188,8 +191,6 @@ def install(app, root):
     app.router.add_get('/remote-hub/sessions', view.directory)
     app.router.add_get('/remote-hub/messages', view.history)
     app.router.add_get('/remote-hub/step', view.history)
-    app.router.add_post('/remote-hub/put', view.control)
-    app.router.add_post('/remote-hub/abort', view.control)
     app.router.add_get('/remote-hub/llms', view.models)
-    app.router.add_post('/remote-hub/llm', view.control)
-    app.router.add_post('/remote-hub/suggest', view.control)
+    for op in ('put', 'intervene', 'abort', 'llm', 'suggest'):
+        app.router.add_post(f'/remote-hub/{op}', view.control)

@@ -135,5 +135,5 @@ def _clear(ctx): _cancel(ctx['handler'].parent)
 @register('agent_after')
 def _done(ctx):
     agent = ctx['handler'].parent
-    if ctx['exit_reason'].get('result') == 'CURRENT_TASK_DONE' and not agent.stop_sig: predict(agent)
+    if not agent.stop_sig: predict(agent)
     elif getattr(agent, '_loop', None): set_loop(agent)

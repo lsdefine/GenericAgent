@@ -102,6 +102,14 @@ AUDIO_HZ = 24000
 MAX_EDGE = 1024  # Limit Live frames without reducing ordinary screenshot resolution.
 
 
+def mic_command(path, audio):
+    from .mac import PANEL
+    exe = PANEL.with_name('ffmpeg')
+    return [str(exe) if exe.is_file() else ffmpeg(), '-hide_banner', '-n',
+           '-f', 'avfoundation', '-i', f'none:{audio}', '-ac', '1', '-ar', str(AUDIO_HZ),
+           '-c:a', 'aac', '-b:a', '64k', '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(path)]
+
+
 def command(args):
     fps = str(args.fps)
     sources = inputs(fps, args.audio, args.demo, args.video)

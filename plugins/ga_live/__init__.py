@@ -25,13 +25,14 @@ class _Reader:
     def __init__(self, path, video='screen'):
         self.source = 'screen' if video == 'screen' else 'camera'
         self.path = path
+        self.audio_path = path
         self.cursor = 0  # first unconsumed audio sample, not wall time
         self.frame = -1
         self.last_sent = None
 
-    def _run(self, seek, *args):
+    def _run(self, seek, *args, source=None):
         cmd = [ga_media._ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
-               *seek, '-f', 'mpegts', '-i', str(self.path), *args]
+               *seek, '-f', 'mpegts', '-i', str(source or self.path), *args]
         return subprocess.run(cmd, capture_output=True, check=True, timeout=15,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
@@ -40,7 +41,7 @@ class _Reader:
         hz = recorder.AUDIO_HZ
         seek = ['-ss', str(start / hz - 2)] if start > 2 * hz else []
         return self._run(seek, '-map', '0:a:0', '-af',
-                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output)
+                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output, source=self.audio_path)
 
     def _levels(self, start):
         # Metadata only. Recheck the last (possibly partial) 100 ms window next poll.
@@ -98,7 +99,7 @@ class _Reader:
         while proc.poll() is None and not interrupted():
             now = time.monotonic()
             if deadline is not None and now >= deadline: return
-            if self.path.exists() and self.path.stat().st_size:
+            if self.audio_path.exists() and self.audio_path.stat().st_size:
                 if audio:
                     for scan, loud in self._levels(scan):
                         if loud: last_sound = scan
@@ -106,7 +107,7 @@ class _Reader:
                     # Start of last loud block + 100 ms block + 300 ms quiet.
                     if scan - last_sound >= recorder.AUDIO_HZ * 4 // 10: return
                     if deadline is None: deadline = now + 5
-                elif self._video(probe=True):
+                elif self.path.exists() and self.path.stat().st_size and self._video(probe=True):
                     return
             # Deduct probe time and wake immediately on recorder exit.
             wake = min(now + 0.5, deadline) if deadline is not None else now + 0.5
@@ -114,7 +115,7 @@ class _Reader:
             except subprocess.TimeoutExpired: pass
 
     def read(self, audio=True):
-        if not self.path.exists() or not self.path.stat().st_size: return []
+        if not any(p.exists() and p.stat().st_size for p in (self.path, self.audio_path)): return []
         blocks = []
         for extract in ([self._audio, self._video] if audio else [self._video]):
             try:
@@ -123,6 +124,16 @@ class _Reader:
                 source = self.source if extract == self._video else 'audio'
                 blocks.append(_text(f'{source} unavailable: {type(exc).__name__}'))
         return blocks
+
+
+def _mic(path, audio):
+    from .mac import PANEL
+    exe = PANEL.with_name('ffmpeg')
+    cmd = [str(exe) if exe.is_file() else recorder.ffmpeg(), '-hide_banner', '-n',
+           '-f', 'avfoundation', '-i', f'none:{audio}', '-ac', '1', '-ar', str(recorder.AUDIO_HZ),
+           '-c:a', 'aac', '-b:a', '64k', '-muxdelay', '0', '-flush_packets', '1', '-f', 'mpegts', str(path)]
+    with path.with_suffix('.log').open('wb') as log:
+        return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=log)
 
 
 def _launch(path, audio, demo, video):
@@ -174,7 +185,19 @@ def attach(handler, *, video='screen', audio='default', demo=False):
         raise RuntimeError('Install FFmpeg with libopus or pip install imageio-ffmpeg') from exc
     path = Path(tempfile.mkdtemp(prefix='live_', dir=handler.cwd)).resolve() / 'live.ts'
     reader = _Reader(path, video)
-    proc, panel = _launch(path, audio, demo, video)
+    # Never let network backpressure stall AVFoundation or synthesize silence.
+    split = sys.platform == 'darwin' and recorder.is_stream(video) and audio != 'none'
+    proc, panel = _launch(path, 'none' if split else audio, demo, video)
+    mic = None
+    if split:
+        reader.audio_path = path.with_suffix('.mic.ts')
+        try:
+            mic = _mic(reader.audio_path, audio)
+        except Exception:
+            proc.kill()
+            proc.wait()
+            if panel: panel.terminate()
+            raise
     done = threading.Event()
     idle = '[Live] Continue observing.'
 
@@ -186,7 +209,12 @@ def attach(handler, *, video='screen', audio='default', demo=False):
     def supervise():
         # agentmain signals cancellation in finally, including on backend failures.
         while not handler.code_stop_signal and not done.wait(0.25):
-            if proc.poll() is not None or (panel and panel.poll() is not None): break
+            if proc.poll() is not None or (panel and panel.poll() is not None) or (mic and mic.poll() is not None): break
+        if mic and mic.poll() is None:
+            try: mic.communicate(b'q\n', timeout=2)
+            except subprocess.TimeoutExpired:
+                mic.kill()
+                mic.wait()
         if proc.poll() is None:
             try: proc.communicate(b'q\n', timeout=5)
             except subprocess.TimeoutExpired:

@@ -18,7 +18,7 @@ import agentmain, llmcore
 from agentmain import GenericAgent
 try:  # optional slash cmds; missing modules must not block main chat
     import chatapp_common  # monkey-patches GenericAgent: /continue /btw /review
-    from continue_cmd import handle_frontend_command, reset_conversation, list_sessions, extract_ui_messages
+    from continue_cmd import continue_with_path, reset_conversation, extract_ui_messages
     from btw_cmd import handle_frontend_command as btw_handle_frontend
     from export_cmd import last_assistant_text, export_to_temp, wrap_for_clipboard
     _SLASH = True
@@ -378,13 +378,8 @@ if prompt:
         _reset_and_rerun()
     if cmd.startswith("/continue"):
         if not _SLASH: _slash_missing('continue_cmd')
-        m = re.match(r'/continue\s+(\d+)\s*$', cmd.strip())
-        sessions = list_sessions(exclude_pid=os.getpid()) if m else []
-        idx = int(m.group(1)) - 1 if m else -1
-        # Resolve target path BEFORE handle (which snapshots current log, shifting indices).
-        target = sessions[idx][0] if 0 <= idx < len(sessions) else None
-        result = handle_frontend_command(agent, cmd)
-        history = extract_ui_messages(target) if target and result.startswith('✅') else None
+        result, target = continue_with_path(agent, cmd)
+        history = extract_ui_messages(target) if target else None
         if history:
             for x in history:
                 if x['role'] == 'assistant' and len(x['content']) > 120_000:

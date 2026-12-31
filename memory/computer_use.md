@@ -3,6 +3,7 @@
 相关L3 memory: **ui_detect.py** ljqCtrl.py/ljqCtrlBg.py ljqCtrl_sop.md
 
 ## 0. GUI操作节奏建议
+需要看截图时，**同一轮**先调用 `code_run` 操作并保存截图，再调用 `file_read` 读取该图；工具会按顺序执行，无需另起一轮。
 进入新界面时，建议先只探测不操作：枚举窗口 + UIA + ljqCtrl截图 + ui_detect，读完实际输出再决定下一步
 明确一个操作后，可以在同一轮执行该动作，短暂等待，再立刻枚举窗口 + 截图/ui_detect 验证新状态；不要在未知状态下把多步决策写进大脚本
 尽量不要预测关键词筛候选，应看 detect 输出、坐标、层级和上下文判断

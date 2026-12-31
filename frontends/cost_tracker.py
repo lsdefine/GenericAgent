@@ -40,6 +40,22 @@ class TokenStats:
         return max(0.0, time.time() - self.started_at)
 
 
+def usage_label(agent, started, *, inline_ttft=False):
+    """Latest model call of this task, not cumulative ledger usage."""
+    backend = getattr(getattr(agent, 'llmclient', None), 'backend', None)
+    s = dict(getattr(backend, 'stats', {}) or {})
+    if (s.get('t_start') or 0) < started: return '', ''
+    def short(n): return f'{n / 1000:.3g}k' if n >= 1000 else str(n)
+    parts = [f'{label} {short(s[k])}' for k, label in [('inp', 'in'), ('cached', 'cache'), ('out', 'out')]
+             if s.get(k) is not None]
+    detail = [s.get('session') or '']
+    if 'ctx' in s: detail.append(f"{s['ctx']:,} chars · {s.get('msgs', 0)} msgs")
+    if (s.get('t_ttft') or 0) > s['t_start']:
+        (parts if inline_ttft else detail).append(f"TTFT {s['t_ttft'] - s['t_start']:.2f}s")
+    if s.get('tps'): parts.append(f"{s['tps']:.0f} t/s")
+    return ' · '.join(parts), ' · '.join(filter(None, detail))
+
+
 # GA's real context budget lives on `BaseSession.context_win` (chars). The
 # trim trigger is `context_win * 3` (see llmcore.trim_messages_history), so
 # `/cost` compares actual-history chars against that cap for consistent units.
@@ -203,12 +219,6 @@ def _iter_ledger_unlocked():
         return
 
 
-def read_ledger() -> list[dict]:
-    """Read all valid lines from the ledger. Skips corrupted lines."""
-    with _ledger_lock:
-        return list(_iter_ledger_unlocked())
-
-
 def _aggregate_sessions(entries) -> dict[str, dict]:
     sessions: dict[str, dict] = {}
     for e in entries:
@@ -368,7 +378,7 @@ def install() -> None:
     global _INSTALLED
     if _INSTALLED: return
     import llmcore
-    orig_record, orig_print = llmcore._record_usage, print
+    orig_record, orig_print = llmcore._record_usage, getattr(llmcore, 'print', print)
 
     def record_patched(usage, api_mode):
         # Handles INPUT / CACHE only; OUTPUT comes via `[Output]` print_patched

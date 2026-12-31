@@ -1,3 +1,4 @@
+"""Use web_scan and web_execute_js instead of this module, unless debugging."""
 import json, threading, time, uuid, queue, socket, requests, traceback
 from typing import Any
 from simple_websocket_server import WebSocketServer, WebSocket
@@ -100,7 +101,9 @@ class TMWebDriver:
                 code = data.get('code')
                 timeout = float(data.get('timeout', 10.0))
                 try: result = self.execute_js(code, timeout=timeout, session_id=session_id)
-                except Exception as e: return json.dumps({'r': {'error': str(e)}}, ensure_ascii=False)
+                except Exception as e:
+                    result = {'error': str(e)}
+                    if getattr(e, 'extra_info', None): result['extra_info'] = e.extra_info
                 try: safe_print('[remote result]', (str(code)[:50] + ' RESULT:' +str(result)[:50]).replace('\n', ' '))
                 except Exception: pass
                 return json.dumps({'r': result}, ensure_ascii=False)
@@ -148,10 +151,9 @@ class TMWebDriver:
                             if sess and sess.is_active(): sess.info = session_info
                             else: driver._register_client(session_id, self, session_info)
                     elif data.get('type') == 'ack': driver.acks[data.get('id','')] = True
-                    elif data.get('type') == 'result':  
-                        driver.results[data.get('id')] = {'success': True, 'data': data.get('result'), 'newTabs': data.get('newTabs', [])}  
-                    elif data.get('type') == 'error':  
-                        driver.results[data.get('id')] = {'success': False, 'data': data.get('error'), 'newTabs': data.get('newTabs', [])}  
+                    elif data.get('type') in ('result', 'error'):
+                        driver.results[data.get('id')] = {'success': data['type'] == 'result', 'data': data.get(data['type']),
+                                                          'newTabs': data.get('newTabs', []), 'extra_info': data.get('extra_info')}
                 except Exception as e:  
                     safe_print(f"Error handling message: {e}")  
                     if hasattr(self, 'data'): safe_print(self.data)  
@@ -191,7 +193,10 @@ class TMWebDriver:
             safe_print('remote_execute_js')
             response = self._remote_cmd({"cmd": "execute_js", "sessionId": session_id, 
                                          "code": code, "timeout": str(timeout)}).get('r', {})
-            if response.get('error'): raise Exception(response['error'])
+            if response.get('error'):
+                err = Exception(response['error'])
+                err.extra_info = response.get('extra_info')
+                raise err
             return response
  
         session = self.sessions.get(session_id)
@@ -241,8 +246,12 @@ class TMWebDriver:
         
         result = self.results.pop(exec_id)  
         if exec_id in self.acks: self.acks.pop(exec_id)
-        if not result['success']: raise Exception(result['data'])  
+        if not result['success']:
+            err = Exception(result['data'])
+            err.extra_info = result.get('extra_info')
+            raise err
         rr = {'data': result['data']}
+        if result.get('extra_info'): rr['extra_info'] = result['extra_info']
         newtabs = result.get('newTabs', []); [x.pop('ts', None) for x in newtabs]
         if newtabs: rr['newTabs'] = newtabs
         return rr

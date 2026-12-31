@@ -4,19 +4,22 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import inspect
 import json
 import logging
 import math
 import os
+import random
 import re
 import time
 import urllib.error
 import urllib.request
 import zlib
+from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
 
 import websockets
 try:
@@ -39,6 +42,25 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 # 仅用于过滤不知道本项目的扫描和噪声，不是安全秘密。
 # 即使该值公开，握手访问安全仍由不可猜测、不得泄露的 UUID 保证。
 DEFAULT_ACCESS_KEY = "ljq-p2p-ws-default-access-key-v1-7f3c9a2e"
+DEFAULT_STUN_URL = "stun:47.101.182.29:49157"
+
+
+STANDARD_SIGNAL_URL = "ws://47.101.182.29:49157/ws"
+
+
+def secure_signal_url(url: str) -> str:
+    """信令统一走 47 VPS 明文 ws(无 TLS)。
+
+    传输层自带 X25519+HKDF 端到端加密, 信令只转发密文, TLS 不增加机密性,
+    反而多一跳 jump1 反代(且不转 UDP STUN)。2.33.4 曾把旧配对改写成
+    wss://p2p.gaagent.ai, 这里把这类已保存配对原房间迁回 47, 房间号不变。
+    """
+    parts = urlsplit(url)
+    if parts.hostname == "p2p.gaagent.ai":
+        std = urlsplit(STANDARD_SIGNAL_URL)
+        return urlunsplit((std.scheme, std.netloc, parts.path or std.path, parts.query, parts.fragment))
+    return url
+
 
 def signed_url(url: str, action: str, target: str, key: str = DEFAULT_ACCESS_KEY) -> str:
     """为一次请求添加短时有效、不可重放的 HMAC 查询参数。"""
@@ -53,7 +75,7 @@ def signed_url(url: str, action: str, target: str, key: str = DEFAULT_ACCESS_KEY
 
 def code_url(signal_url: str, endpoint: str) -> str:
     """把 ws(s)://host/[prefix/]ws 转成 http(s)://host/[prefix/]code/...。"""
-    parts = urlsplit(signal_url)
+    parts = urlsplit(secure_signal_url(signal_url))
     scheme = {"ws": "http", "wss": "https"}.get(parts.scheme)
     if not scheme:
         raise ValueError("signal_url must use ws:// or wss://")
@@ -81,13 +103,14 @@ def keypair():
     sk = X25519PrivateKey.generate()
     return sk, _pub_raw(sk.public_key())
 
-def session_key(sk, peer_pub: bytes) -> bytes:
+def session_key(sk, peer_pub: bytes, psk: bytes = b"") -> bytes:
     """ECDH + HKDF 派生 32 字节会话密钥。
 
     salt 取两个公钥排序后拼接，双方算出同一个值，且把密钥绑定到本次配对。
+    psk(共享秘密)也并入 salt：不知 psk 的信令方换公钥做中间人也解不开；空 psk 与旧版完全一致。
     """
     mine = _pub_raw(sk.public_key())
-    salt = b"".join(sorted([mine, peer_pub]))
+    salt = b"".join(sorted([mine, peer_pub])) + psk
     shared = sk.exchange(X25519PublicKey.from_public_bytes(peer_pub))
     return HKDF(
         algorithm=hashes.SHA256(), length=32, salt=salt, info=b"p2p-ws/v1"
@@ -117,11 +140,33 @@ def open_(key: bytes, frame: bytes):
 # ---- merged from signal.py ----
 log = logging.getLogger("p2p_ws.signal")
 
+def _ws_connect_kw():
+    """websockets.connect 的固定实参。
+
+    信令必须直连。websockets ≥14 的 connect() 默认读 HTTPS_PROXY/ALL_PROXY, 而 GA 会把给 LLM
+    配的翻墙代理写进这些变量(android_entry._apply_proxy) —— 于是短码换房(urlopen 已显式清代理,
+    见文末 _direct_opener)与信令 WS 分走两条路: 换码直连、信令走代理。代理多半不支持非标端口
+    49157, 且 socks5 还需 python_socks(未打包 → ImportError), 结果是配了代理的用户必然连不上,
+    报的还是与网络无关的错。这里显式声明不走代理, 与「两步必须同路」的不变量对齐。
+    proxy= 在 <14 不存在, 故按签名探测而非 try/except —— 后者会把真实的连接错误一并吞掉。"""
+    kw = {"max_size": 1 << 21}
+    try:
+        if "proxy" in inspect.signature(websockets.connect).parameters:
+            kw["proxy"] = None
+    except (TypeError, ValueError):
+        pass
+    return kw
+
+
+_WS_CONNECT_KW = _ws_connect_kw()
+
+
 class Signal:
     def __init__(
         self, url: str, room: str, retries: int = 6,
         access_key: str = DEFAULT_ACCESS_KEY,
     ):
+        url = secure_signal_url(url)
         separator = "&" if "?" in url else "?"
         self.url = f"{url}{separator}room={room}"
         self.room = room
@@ -140,17 +185,21 @@ class Signal:
         return signed_url(self.url, "ws", self.room, self.access_key)
 
     async def start(self):
-        self._ws = await websockets.connect(self._signed_url(), max_size=1 << 21)
+        # 半开连接(切网/熄屏)靠 ping 在 ~25s 内暴露，默认 20+20s 太慢
+        self._ws = await websockets.connect(
+            self._signed_url(), ping_interval=15, ping_timeout=10, **_WS_CONNECT_KW)
         self._ready.set()
         self._task = asyncio.create_task(self._loop())
         return self
 
     async def close(self):
         self._closing = True
+        self._ready.clear()
         if self._task:
             self._task.cancel()
         if self._ws:
-            await self._ws.close()
+            # 失效会话不等对端关闭握手，先中止本地传输以释放房间。
+            self._ws.transport.abort()
 
     @property
     def alive(self) -> bool:
@@ -162,11 +211,29 @@ class Signal:
         return self._queues.setdefault(type_, asyncio.Queue())
 
     async def expect(self, type_: str, timeout: float = 15):
-        return await asyncio.wait_for(self.queue(type_).get(), timeout)
+        """等指定类型消息；连接关闭或服务端报错(如被顶号)时立即抛错，不傻等到超时。"""
+        want = asyncio.ensure_future(self.queue(type_).get())
+        fail = [asyncio.ensure_future(self.queue(t).get()) for t in ("closed", "error")]
+        try:
+            done, _ = await asyncio.wait(
+                [want, *fail], timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            if want in done:
+                return want.result()
+            if not done:
+                raise asyncio.TimeoutError(f"no {type_!r} within {timeout}s")
+            raise ConnectionError(f"signal ended while waiting {type_!r}: {next(iter(done)).result()}")
+        finally:
+            for f in (want, *fail):
+                if not f.done():
+                    f.cancel()
 
     async def send(self, obj: dict, timeout: float = 15):
         """等连接就绪后发送；重连期间会阻塞而不是直接失败。"""
+        if self._closing:
+            raise ConnectionError("signal is closed")
         await asyncio.wait_for(self._ready.wait(), timeout)
+        if self._closing:
+            raise ConnectionError("signal is closed")
         await self._ws.send(json.dumps(obj))
 
     async def _loop(self):
@@ -254,6 +321,7 @@ class P2PSocket:
         self._direct_open = asyncio.Event()
         self._peer_watch = None
         self._direct_task = None
+        self._close_task = None
         self._upgrade_prepare = asyncio.Event()
         self._upgrade_ack = asyncio.Event()
         self._upgrade_commit = asyncio.Event()
@@ -262,7 +330,7 @@ class P2PSocket:
     @classmethod
     async def connect(
         cls, signal_url: str, room: str, *, direct_timeout=15, peer_timeout=120,
-        retries=6, stun=True, access_key=DEFAULT_ACCESS_KEY,
+        retries=6, stun=True, access_key=DEFAULT_ACCESS_KEY, psk=b"",
     ):
         """连接同一 UUID 的另一个客户端，直连失败自动回退中继。"""
         self = cls(
@@ -270,6 +338,7 @@ class P2PSocket:
             peer_timeout=peer_timeout, retries=retries, stun=stun,
             access_key=access_key,
         )
+        self._psk = psk
         try:
             await self._connect()
         except BaseException:
@@ -289,7 +358,7 @@ class P2PSocket:
             {"type": "key", "key": base64.b64encode(public).decode()}
         )
         key_msg = await self.signal.expect("key")
-        self._key = session_key(private, base64.b64decode(key_msg["key"]))
+        self._key = session_key(private, base64.b64decode(key_msg["key"]), getattr(self, "_psk", b""))
         self.signal.on_data = self._on_relay_data
         self._relay_ready.set()
         self.mode = "relay"
@@ -372,17 +441,23 @@ class P2PSocket:
         return item
 
     async def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        if self._peer_watch is not None and self._peer_watch is not asyncio.current_task():
-            self._peer_watch.cancel()
-        if self._direct_task is not None and self._direct_task is not asyncio.current_task():
-            self._direct_task.cancel()
-        await self._drop_direct()
-        await self.signal.close()
-        self._inbox.put_nowait(_Closed("socket is closed"))
-        self.mode = "closed"
+        if self._close_task is None:
+            self.closed = True
+            for task in (self._peer_watch, self._direct_task):
+                if task is not None and task is not asyncio.current_task():
+                    task.cancel()
+            self._inbox.put_nowait(_Closed("socket is closed"))
+            self.mode = "closed"
+            self._close_task = asyncio.create_task(self._finish_close())
+        await asyncio.shield(self._close_task)
+
+    async def _finish_close(self):
+        await self.signal.close()  # 先撤销信令，不能让 RTC 清理阻塞房间释放。
+        cleanup = asyncio.create_task(self._drop_direct())
+        _, pending = await asyncio.wait({cleanup}, timeout=1)
+        if pending:
+            cleanup.cancel()  # wait_for 会等取消完成，遇到慢清理仍可能无界等待。
+            log.warning("direct cleanup exceeded 1s; reconnect may proceed")
 
     async def __aenter__(self):
         return self
@@ -569,10 +644,18 @@ class _Closed:
 # ---- merged from invite.py ----
 _CODE = re.compile(r"^[0-9]{9}$")
 
+# 短码换房与随后的 WS 信令必须走同一条路: websockets 从不读环境代理, 而 urlopen 默认读
+# (GA 给 LLM 配的翻墙代理会写进 HTTP_PROXY/http_proxy)。两步分道时, 换码走代理、信令直连,
+# 代理不支持非标端口(如 49157)就只在换码这步炸, 报出与网络无关的 RemoteDisconnected。
+# 信令服务器是直连服务, 这里显式清空代理与之对齐。
+_direct_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 async def _post_json(url: str, timeout: float = 15):
     def request():
-        req = urllib.request.Request(url, data=b"", method="POST")
-        with urllib.request.urlopen(req, timeout=timeout) as response:
+        req = urllib.request.Request(url, data=b"", method="POST",
+                                     headers={"User-Agent": "GenericAgent-P2P/1.0"})
+        with _direct_opener.open(req, timeout=timeout) as response:
             return json.load(response)
 
     try:
@@ -580,6 +663,8 @@ async def _post_json(url: str, timeout: float = 15):
     except urllib.error.HTTPError as exc:
         reason = exc.read().decode(errors="replace").strip()
         raise ConnectionError(f"short-code server rejected request: {exc.code} {reason}") from exc
+    except Exception as exc:                     # 网络层失败带上 URL 与异常类型: 原来只剩一句 RemoteDisconnected, 无从判断死在哪一步
+        raise ConnectionError(f"short-code server unreachable ({type(exc).__name__}: {exc}) url={url}") from exc
 
 # ---- optional HTTP-over-P2P tunnel ----
 _HTTP_REQ, _HTTP_RES = "p2p-http.req", "p2p-http.res"
@@ -807,6 +892,7 @@ class HTTPLocalProxy:
         self._app = self._runner = self._site = self._receiver = None
         self._pending, self._closed = {}, asyncio.Event()
         self._counter = 0
+        self.last_used = time.monotonic()  # 供上层回收空闲代理
 
     async def start(self):
         if self._runner:
@@ -849,6 +935,7 @@ class HTTPLocalProxy:
         return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"} if allowed else {}
 
     async def _handle(self, request):
+        self.last_used = time.monotonic()
         _, web, _ = _http_modules()
         cors_headers = self._cors_headers(request)
         if request.method == "OPTIONS":
@@ -983,7 +1070,7 @@ def save_room(signal_url: str, room: str, *, name: str = "default", path=ROOMS_F
     path.parent.mkdir(parents=True, exist_ok=True)
     rooms = _load_rooms(path)
     rooms[name] = {
-        "signal_url": signal_url,
+        "signal_url": secure_signal_url(signal_url),
         "room": room,
         "saved_at": int(time.time()),
     }
@@ -1000,7 +1087,10 @@ def save_room(signal_url: str, room: str, *, name: str = "default", path=ROOMS_F
 def load_room(name: str = "default", *, path=ROOMS_FILE):
     """读取命名配对，返回包含 signal_url/room/saved_at 的字典。"""
     try:
-        return _load_rooms(path)[name].copy()
+        saved = _load_rooms(path)[name].copy()
+        if "signal_url" in saved:
+            saved["signal_url"] = secure_signal_url(saved["signal_url"])
+        return saved
     except KeyError as exc:
         raise KeyError(f"saved room not found: {name}") from exc
 
@@ -1063,12 +1153,241 @@ async def connect_code(
     )
 
 
+# ---- 多人组：同一 UUID 即全部权限；名单走大厅，数据走两两派生的普通 1v1 房间 ----
+
+async def retry_forever(attempt, on_error=None, *, stable=30, window=60, budget=8):
+    """永久重试 attempt()。节奏三层:
+    1) 本轮活过 stable 秒(正常会话被掉线/被顶号) -> 0.2~1s 秒级重连;
+    2) 秒断/连不上 -> 抖动指数退避 1,2,4..60s, 防"配对即断"空转;
+    3) 兜底: 任意 window 秒内最多 budget 次, 远低于信令服务器每 IP 限速。
+    抖动也避免服务端重启时大量客户端同一秒齐涌。"""
+    loop = asyncio.get_running_loop()
+    delay, recent = 0, deque()
+    while True:
+        now = loop.time()
+        while recent and now - recent[0] >= window:
+            recent.popleft()
+        if len(recent) >= budget:
+            await asyncio.sleep(recent[0] + window - now)
+            continue
+        recent.append(now)
+        try:
+            await attempt()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if on_error:
+                on_error(exc)
+        delay = 0 if loop.time() - now >= stable else min(max(delay * 2, 1), 60)
+        await asyncio.sleep(random.uniform(0.2, 1) if delay == 0 else delay * random.uniform(0.5, 1.5))
+
+
+def pair_room(room: str, caller: str, callee: str) -> str:
+    """主叫到被叫的专属房间：双方独立算出同一值；有方向，A 呼 B 与 B 呼 A 互不干扰。"""
+    return hashlib.sha256(f"{room}\n{caller}\n{callee}".encode()).hexdigest()
+
+
+class Group:
+    """以成员名 me 加入 UUID room 的多人组。
+
+    大厅连接收在线名单(变化时推送，无轮询)并转发呼叫。两两连接按需建立：
+    open(peer) 经大厅呼叫对方，双方进入 pair_room(主叫, 被叫) 的普通 P2PSocket，
+    主叫交给 use(socket, peer)，被叫交给 serve(socket, peer)。主叫断线自动重呼；
+    close(peer) 停止，对方离组时暂停、回来后自动恢复。不 open 就不占连接。
+    同名重入会顶掉旧连接，因此每个进程须用唯一成员名。
+    """
+
+    def __init__(self, signal_url, room, me, serve, use, *, access_key=DEFAULT_ACCESS_KEY, auto=()):
+        self.signal_url, self.room, self.me = secure_signal_url(signal_url), room, me
+        self.serve, self.use, self.access_key = serve, use, access_key
+        self.auto = tuple(auto)  # 名字以这些前缀开头的成员一上线就自动 open
+        self.members: set[str] = set()
+        self._ws = None
+        self._wanted: set[str] = set()
+        self._out: dict[str, asyncio.Task] = {}  # 本端主叫
+        self._in: dict[str, asyncio.Task] = {}   # 对方呼入
+
+    async def run(self):
+        try:
+            await retry_forever(self._lobby)
+        finally:
+            for task in [*self._out.values(), *self._in.values()]:
+                task.cancel()
+
+    def open(self, peer):
+        self._wanted.add(peer)
+        self._sync(self.members)
+
+    def close(self, peer):
+        self._wanted.discard(peer)
+        if task := self._out.pop(peer, None):
+            task.cancel()
+
+    async def _lobby(self):
+        room = hashlib.sha256(f"{self.room}:lobby".encode()).hexdigest()
+        sep = "&" if "?" in self.signal_url else "?"
+        url = f"{self.signal_url}{sep}{urlencode({'room': room, 'member': self.me})}"
+        seq = 0  # 服务端广播在锁外发送可能乱序，只认更大的 seq
+        async with websockets.connect(
+            signed_url(url, "ws", room, self.access_key), ping_interval=15, ping_timeout=10,
+            **_WS_CONNECT_KW,
+        ) as ws:
+            try:
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    if msg.get("type") == "members" and msg["seq"] > seq:
+                        seq = msg["seq"]
+                        self._ws = ws  # 收到名单才算在线：members 与 _ws 同时有效
+                        self._sync(set(msg["members"]) - {self.me})
+                    elif msg.get("type") == "call":
+                        self._answer(msg["from"])
+            finally:
+                self._ws = None
+
+    def _sync(self, members):
+        self.members = members
+        for tasks in (self._out, self._in):
+            for peer in set(tasks) - members:
+                tasks.pop(peer).cancel()
+        wanted = (self._wanted & members) | {p for p in members if p.startswith(self.auto)}
+        for peer in wanted - set(self._out):
+            self._out[peer] = asyncio.create_task(retry_forever(lambda peer=peer: self._call(peer)))
+
+    async def _call(self, peer):
+        if self._ws is None:
+            raise ConnectionError("lobby offline")
+        await self._ws.send(json.dumps({"type": "call", "to": peer}))
+        await self._link(pair_room(self.room, self.me, peer), self.use, peer)
+
+    def _answer(self, peer):
+        """每次呼叫只接一次；对方重呼时旧连接必已失效，直接替换。"""
+        if old := self._in.pop(peer, None):
+            old.cancel()
+
+        async def once():
+            with suppress(Exception):
+                await self._link(pair_room(self.room, peer, self.me), self.serve, peer)
+            if self._in.get(peer) is task:
+                del self._in[peer]
+        task = self._in[peer] = asyncio.create_task(once())
+
+    async def _link(self, room, handler, peer):
+        socket = await P2PSocket.connect(
+            self.signal_url, room, access_key=self.access_key,
+            direct_timeout=15, peer_timeout=15,
+            psk=hashlib.sha256(f"{self.room}:psk".encode()).digest(),  # 组 UUID 绑进密钥, 防信令中间人
+        )
+        try:
+            await handler(socket, peer)
+        finally:
+            await socket.close()
+
+
+class HubUnion:
+    """customer 侧把组内所有 hub 合成一个 hub API；hub 本身不改。
+
+    作 Group(auto=("hub:",)) 的 use 回调，每台 hub 一条 socket。会话名对外为
+    name@hub(不同 PC 的 GA 常同名)；/api/peers 逐台带各自 psig 增量拉取再合并；
+    GET /api/hubs 列在线 hub；POST /api/sessions 按 body 的 "hub" 选机，缺省取名字最小者。
+    """
+
+    def __init__(self, timeout=22):
+        self.hubs, self.rows, self.timeout = {}, {}, timeout  # rows: hub -> (psig, rows)
+        self.lost = {}  # 刚断线的 hub -> 时刻: 宽限期内保留它的会话行, 重连时界面不闪
+        self._pending, self._seq = {}, 0
+
+    async def use(self, socket, peer):
+        hub = peer.split(":", 1)[-1]
+        _claim_receiver(socket, self)
+        self.hubs[hub] = socket
+        self.lost.pop(hub, None)
+        try:
+            while True:
+                with suppress(TypeError, ValueError, AttributeError):
+                    message = json.loads(await socket.recv())
+                    future = self._pending.get(message.get("id"))
+                    if future is not None and not future.done():
+                        future.set_result(message)
+        finally:
+            if self.hubs.get(hub) is socket:
+                del self.hubs[hub]
+                self.lost[hub] = time.monotonic()
+            _release_receiver(socket, self)
+
+    def live(self, grace=20):
+        """在线 hub + 宽限期内断线的 hub; 超期才清掉会话行。"""
+        for hub, at in list(self.lost.items()):
+            if time.monotonic() - at > grace:
+                del self.lost[hub]
+                self.rows.pop(hub, None)
+        return set(self.hubs) | set(self.lost)
+
+    async def _one(self, hub, method, target, body=b""):
+        self._seq += 1
+        rid = f"u{self._seq}"
+        future = self._pending[rid] = asyncio.get_running_loop().create_future()
+        try:
+            await self.hubs[hub].send(json.dumps({
+                "v": 1, "type": _HTTP_REQ, "id": rid, "method": method, "target": target,
+                "headers": [["Content-Type", "application/json"]] if body else [],
+                "body": base64.b64encode(body).decode("ascii")}, separators=(",", ":")))
+            res = await asyncio.wait_for(future, self.timeout)
+        finally:
+            self._pending.pop(rid, None)
+        return int(res.get("status") or 502), base64.b64decode(res.get("body") or "")
+
+    async def request(self, method, target, body=b""):
+        """返回 (status, body bytes)。"""
+        parts = urlsplit(target)
+        path = parts.path.split("/")
+        if parts.path == "/api/hubs":
+            return 200, json.dumps(sorted(self.hubs)).encode()
+        if parts.path == "/api/peers":
+            return await self._peers(dict(parse_qsl(parts.query, keep_blank_values=True)).get("psig"))
+        hub = None
+        if len(path) > 3 and path[1] == "api" and "@" in unquote(path[2]):  # webui 的 encodeURIComponent 把 @ 编成 %40
+            name, _, hub = unquote(path[2]).rpartition("@")
+            path[2] = quote(name, safe="")
+            target = urlunsplit(("", "", "/".join(path), parts.query, ""))
+        elif body:
+            with suppress(ValueError, AttributeError):
+                hub = json.loads(body).get("hub")
+        # A qualified session belongs to exactly one machine, even after its disconnect grace expires.
+        if hub is None:
+            hub = min(self.hubs, default=None)
+        if hub not in self.hubs:  # 指名的 hub 正在重连: 回 503, 不改投别台
+            return 503, b'{"error":"no hub online","code":503}'
+        status, data = await self._one(hub, method, target, body)
+        if parts.path == "/api/sessions" and status == 200:
+            with suppress(ValueError, TypeError):
+                data = json.loads(data)
+                data = json.dumps({**data, "name": f"{data['name']}@{hub}", "hub": hub}).encode()
+        return status, data
+
+    async def _peers(self, psig):
+        async def pull(hub):
+            target = "/api/peers?" + urlencode({"psig": self.rows.get(hub, ("",))[0]})
+            status, data = await self._one(hub, "GET", target)
+            reply = json.loads(data) if status == 200 else {}
+            if "rows" in reply and hub in self.hubs:
+                self.rows[hub] = (reply["psig"], [
+                    {**row, "name": f"{row['name']}@{hub}", "hub": hub} for row in reply["rows"]])
+
+        hubs = sorted(self.live())
+        await asyncio.gather(*map(pull, sorted(self.hubs)), return_exceptions=True)  # 超时/重连中沿用上次的行
+        rows = [row for hub in hubs for row in self.rows.get(hub, ("", []))[1]]
+        if psig is None:
+            return 200, json.dumps(rows).encode()
+        sig = hashlib.md5(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
+        return 200, json.dumps({"same": 1} if psig == sig else {"rows": rows, "psig": sig}).encode()
+
+
 connect = P2PSocket.connect
 
 __all__ = [
     "DEFAULT_ACCESS_KEY", "ROOMS_FILE", "Invite", "P2PSocket", "Signal",
     "HTTPExporter", "HTTPLocalProxy", "export_http", "mount_http",
     "connect", "connect_code", "connect_saved", "create_code", "load_room",
-    "save_room", "signed_url",
+    "save_room", "signed_url", "Group", "HubUnion", "pair_room", "retry_forever",
 ]
 

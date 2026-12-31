@@ -29,23 +29,6 @@ def _pairs(content):
             pairs.append((pending, body.strip())); pending = None
     return pairs
 
-def _first_user(pairs):
-    for p, _ in pairs:
-        try: msg = json.loads(p)
-        except Exception: continue
-        if not isinstance(msg, dict): continue
-        for blk in msg.get('content', []) or []:
-            if isinstance(blk, dict) and blk.get('type') == 'text':
-                t = strip_project_mode(blk.get('text') or '').strip()
-                if t and '<history>' not in t and not t.startswith('### [WORKING MEMORY]'):
-                    return t
-    for p, _ in pairs[:1]:
-        for line in p.splitlines():
-            s = line.strip()
-            if s and not s.startswith('###'): return s
-    return ''
-
-
 def _last_user(text):
     """Last real user prompt. Scans `=== Prompt ===` blocks directly (no
     Prompt/Response pairing, so response-less/aborted sessions still preview),
@@ -59,50 +42,6 @@ def _last_user(text):
                 return t
     return ''
 
-
-def _last_summary(pairs):
-    for _, response_body in reversed(pairs):
-        try:
-            blocks = ast.literal_eval(response_body)
-        except Exception:
-            continue
-        if not isinstance(blocks, list):
-            continue
-        text_parts = []
-        for block in blocks:
-            if isinstance(block, dict) and block.get('type') == 'text':
-                text = block.get('text', '')
-                if isinstance(text, str) and text:
-                    text_parts.append(text)
-        match = _SUMMARY_RE.search('\n'.join(text_parts))
-        if match:
-            summary = match.group(1).strip()
-            if summary:
-                return summary
-    return ''
-
-
-def _preview_text(pairs):
-    return _last_summary(pairs) or _first_user(pairs)
-
-def _recent_context(my_pid, n=5):
-    """扫描最近 n 个 model_response 文件（排除自身），提取 lastQ / lastA。"""
-    out = []
-    for f in sorted(glob.glob(_LOG_GLOB), key=os.path.getmtime, reverse=True):
-        m = re.search(r'model_responses_(\d+)', os.path.basename(f))
-        if not m or m.group(1) == str(my_pid): continue
-        try: c = open(f, encoding='utf-8', errors='ignore').read()
-        except Exception: continue
-        q = s = ""
-        for hm in re.finditer(r'<history>(.*?)</history>', c, re.DOTALL):
-            u = re.search(r'\[USER\]:\s*(.+?)(?:\\n|<)', hm.group(1))
-            if u: q = u.group(1)
-        sm = _SUMMARY_RE.search(c)
-        if sm: s = sm.group(1).strip()
-        q, s = q[:60].strip(), s[:60].replace('\n', ' ').strip()
-        out.append(f'· {m.group(1)} | lastQ: {q or "-"} | lastA: {s or "-"}')
-        if len(out) >= n: break
-    return ('[RecentContext] 近期并行会话（非当前）:\n' + '\n'.join(out) + '\n[/RecentContext]') if out else ""
 
 def _parse_native_history(pairs):
     history = []
@@ -166,7 +105,7 @@ def _derive_hist_info(history):
         if role == 'user':
             if _is_tool_result(m): continue            # tool_result 轮不是提问
             t = strip_project_mode(_all_text(m)).strip()
-            if t and not t.startswith(_INJECT_MARKERS):
+            if t and not t.startswith(_INJECT_MARKERS) and t != '[ERROR] Incomplete response. Regenerate and tooluse.':
                 out.append(f'[USER]: {t}')
         elif role == 'assistant':
             txt = re.sub(r'```.*?```|<thinking>.*?</thinking>', '', _all_text(m), flags=re.DOTALL)
@@ -206,33 +145,6 @@ def file_contains_all(path, terms, max_bytes=_GREP_WIN):
         if t and t.encode('utf-8', errors='ignore') not in hay:
             return False
     return True
-
-
-def search_sessions(query, sessions, max_bytes=_GREP_WIN):
-    """Filter `sessions` ([(path, mtime, preview, n), ...]) by content grep.
-
-    `query` is whitespace-split into AND terms (case-insensitive). Each
-    session is kept iff its path/preview already match OR the first
-    `max_bytes` of its file contain every term. Order is preserved.
-    Empty/whitespace query returns the list as-is.
-    """
-    q = (query or '').strip().lower()
-    if not q:
-        return list(sessions or [])
-    terms = [t for t in q.split() if t]
-    if not terms:
-        return list(sessions or [])
-    out = []
-    for item in sessions or []:
-        path = item[0] if len(item) > 0 else ''
-        preview = item[2] if len(item) > 2 else ''
-        meta = (os.path.basename(path) + '\n' + (preview or '')).lower()
-        if all(t in meta for t in terms):
-            out.append(item)
-            continue
-        if file_contains_all(path, terms, max_bytes=max_bytes):
-            out.append(item)
-    return out
 
 
 def _preview_from_file(path):
@@ -822,6 +734,11 @@ def extract_ui_messages(path):
     try:
         with open(path, encoding='utf-8', errors='replace') as f: content = f.read()
     except Exception: return []
+    return extract_ui_messages_text(content)
+
+
+def extract_ui_messages_text(content):
+    """Replay log text, including archive members, without extracting to disk."""
     pairs = _pairs(content)
     if not pairs: return []
     # tool_results live in the *next* Prompt's content; index look-ahead.
@@ -829,25 +746,33 @@ def extract_ui_messages(path):
     for i in range(len(pairs) - 1):
         next_tr[i] = _tool_results_from_prompt(pairs[i + 1][0])
 
+    stamps = re.findall(r'^=== Prompt ===\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', content, re.M)
     out, assistant, round_turn = [], None, 0
     for i, (prompt, response) in enumerate(pairs):
+        try:
+            ts = time.mktime(time.strptime(stamps[i], '%Y-%m-%d %H:%M:%S'))
+        except (IndexError, ValueError, OverflowError):
+            ts = None
         user = _user_text(prompt)
         seg = _format_response_segment(response, next_tr[i])
         if user:
             if assistant is not None: out.append(assistant)
-            out.append({'role': 'user', 'content': user})
+            out.append({'role': 'user', 'content': user, 'ts': ts})
             # Turn 1 marker too — agent_loop yields one per LLM call, including the
             # first, so fold_turns treats every non-last call uniformly as a fold.
-            assistant = {'role': 'assistant',
-                         'content': f"\n\n**LLM Running (Turn 1) ...**\n\n{seg}"}
+            step = f"\n\n**LLM Running (Turn 1) ...**\n\n{seg}"
+            assistant = {'role': 'assistant', 'ts': ts,
+                         'content': step, 'turn_segs': [step]}
             round_turn = 1
         else:
             if assistant is None:
-                assistant = {'role': 'assistant', 'content': ''}
+                assistant = {'role': 'assistant', 'content': '', 'turn_segs': []}
                 round_turn = 1
             round_turn += 1
             marker = f"\n\n**LLM Running (Turn {round_turn}) ...**\n\n"
-            assistant['content'] = (assistant['content'] or '') + marker + seg
+            step = marker + seg
+            assistant['turn_segs'].append(step)
+            assistant['content'] = (assistant['content'] or '') + step
     if assistant is not None: out.append(assistant)
     return [m for m in out if (m.get('content') or '').strip()]
 

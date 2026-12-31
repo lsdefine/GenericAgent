@@ -59,6 +59,11 @@ def compress_session(src, dst_dir=None):
     if len(compressed.encode('utf-8')) < 4500:
         return None, f'too small after compress ({len(compressed)}B)'
     dst = os.path.join(dst_dir, name)
+    stem, suffix = os.path.splitext(name)[0], 1
+    while os.path.exists(dst):
+        suffix += 1
+        name = f'{stem}_{suffix}.txt'
+        dst = os.path.join(dst_dir, name)
     with open(dst, 'w', encoding='utf-8', newline='') as f:
         f.write(compressed)
     orig_kb, new_kb = os.path.getsize(src) // 1024, os.path.getsize(dst) // 1024
@@ -87,18 +92,11 @@ def _compress_raw(text):
 _RE_HISTORY = re.compile(r'<history>(.*?)</history>', re.S)
 
 def _parse_history_block(raw):
-    """Parse <history> block into ['[USER]...', '[Agent]...'] lines."""
-    lines = [l.strip() for l in raw.split('\n') if l.strip()]
-    parsed = [l for l in lines if l.startswith('[USER]') or l.startswith('[Agent]')]
-    if len(parsed) >= 2:
-        return parsed
-    # JSON format: literal \\n separators
-    joined = raw.strip()
-    if '\\n[USER]' in joined or '\\n[Agent]' in joined:
-        parts = joined.replace('\\n', '\n').split('\n')
-        parsed = [p.strip() for p in parts if p.strip() and (p.strip().startswith('[USER]') or p.strip().startswith('[Agent]'))]
-        if parsed: return parsed
-    return parsed or []
+    """Accept both real and JSON-escaped line breaks before history entries."""
+    tags = ('[USER]', '[AUTO]', '[Agent]')
+    def entries(text): return [s.strip() for s in text.split('\n') if s.lstrip().startswith(tags)]
+    parsed = entries(raw)
+    return parsed if len(parsed) >= 2 or '\\n' not in raw else entries(raw.replace('\\n', '\n'))
 
 def _merge_history_blocks(all_blocks):
     """Merge sliding-window history blocks into one deduplicated list."""
@@ -133,7 +131,7 @@ def extract_history(src, session_name=None):
     all_blocks = [parsed for m in _RE_HISTORY.finditer(text)
                   if (parsed := _parse_history_block(m.group(1)))]
     if all_blocks:
-        return _merge_history_blocks(all_blocks)
+        return list(dict.fromkeys(_merge_history_blocks(all_blocks)))
     return []
 
 def format_history_block(session_name, history_lines):

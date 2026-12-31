@@ -140,13 +140,16 @@ async function handleBatch(msg, sender) {
 async function handleCDP(msg, sender) {
   const tabId = msg.tabId || sender.tab?.id;
   if (!tabId) return { ok: false, error: 'no tabId' };
+  let attached = false;
   try {
     await chrome.debugger.attach({ tabId }, '1.3');
+    attached = true;
     const result = await chrome.debugger.sendCommand({ tabId }, msg.method, msg.params || {});
+    attached = false;
     await chrome.debugger.detach({ tabId });
     return { ok: true, data: result };
   } catch (e) {
-    try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+    if (attached) try { await chrome.debugger.detach({ tabId }); } catch (_) {}
     return { ok: false, error: e.message };
   }
 }
@@ -278,7 +281,7 @@ async function handleWsExec(data) {
   const onCreated = (tab) => { newTabIds.add(tab.id); };
   chrome.tabs.onCreated.addListener(onCreated);
   try {
-    let res;
+    let res, extra_info;
     try {
       const result = await chrome.scripting.executeScript({
         target: { tabId },
@@ -297,13 +300,17 @@ async function handleWsExec(data) {
     }
     // CDP fallback for CSP-restricted pages
     if (res && !res.ok && res.csp) {
+      extra_info = 'Fell back to CDP.';
       console.log('[TMWD-WS] CDP fallback for tab', tabId);
       const wrappedCode = buildCdpScript(data.code);
+      let attached = false;
       try {
         await chrome.debugger.attach({ tabId }, '1.3');
+        attached = true;
         const cdpRes = await chrome.debugger.sendCommand({ tabId }, 'Runtime.evaluate', {
           expression: wrappedCode, awaitPromise: true, returnByValue: true
         });
+        attached = false;
         await chrome.debugger.detach({ tabId });
         if (cdpRes.exceptionDetails) {
           const desc = cdpRes.exceptionDetails.exception?.description || 'CDP Error';
@@ -312,7 +319,7 @@ async function handleWsExec(data) {
           res = cdpRes.result.value;
         }
       } catch (cdpErr) {
-        try { await chrome.debugger.detach({ tabId }); } catch (_) {}
+        if (attached) try { await chrome.debugger.detach({ tabId }); } catch (_) {}
         res = { ok: false, error: { name: 'Error', message: 'CDP fallback failed: ' + cdpErr.message, stack: '' } };
       }
     }
@@ -325,10 +332,10 @@ async function handleWsExec(data) {
       try { const t = await chrome.tabs.get(id); newTabs.push({id: t.id, url: t.url, title: t.title}); } catch (_) {}
     }
     if (res?.ok) {
-      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs }));
+      ws.send(JSON.stringify({ type: 'result', id: data.id, result: res.data, newTabs, extra_info }));
     } else {
       console.log(res);
-      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs }));
+      ws.send(JSON.stringify({ type: 'error', id: data.id, error: res?.error || 'Unknown error', newTabs, extra_info }));
     }
   } catch (e) {
     ws.send(JSON.stringify({ type: 'error', id: data.id, error: { name: e.name || 'Error', message: e.message || String(e), stack: e.stack || '' } }));
@@ -374,7 +381,9 @@ function connectWS() {
           // Custom protocol message → route to handleExtMessage
           if (code.tabId === undefined && data.tabId !== undefined) code.tabId = data.tabId;
           const res = await handleExtMessage(code, {});
-          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error }));
+          const usesCDP = code.cmd === 'cdp' || (code.cmd === 'batch' && Array.isArray(code.commands) && code.commands.some(c => c?.cmd === 'cdp'));
+          const extra_info = usesCDP ? "Most operations don't need CDP. Prefer regular JS." : undefined;
+          ws.send(JSON.stringify({ type: res.ok ? 'result' : 'error', id: data.id, result: res.data ?? res.results ?? res, error: res.error, extra_info }));
         } else if (typeof code === 'string') {
           // Plain JS code
           await handleWsExec(data);

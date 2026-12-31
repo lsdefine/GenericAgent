@@ -453,10 +453,6 @@ def send_message(receive_id, content, msg_type="text", use_card=False, receive_i
     return _send_raw(receive_id, content, msg_type, receive_id_type)
 
 
-def update_message(message_id, content):
-    return _patch_card(message_id, _card(content))
-
-
 def _upload_image_sync(file_path):
     try:
         with open(file_path, "rb") as f:

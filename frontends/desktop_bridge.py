@@ -40,9 +40,9 @@ WS API (state sync):
 """
 from __future__ import annotations
 
-import asyncio, atexit, contextlib, copy, importlib, json, os, re, shutil, subprocess, sys
+import asyncio, atexit, contextlib, importlib, json, os, re, shutil, subprocess, sys
 from collections import Counter, deque
-import threading, time, traceback, uuid
+import threading, time, uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
@@ -141,22 +141,20 @@ def strip_final_info_marker(text: Any) -> str:
     return _FINAL_INFO_RE.sub('', str(text or ''))
 
 
-def normalize_final_turn_segs(full: str, outputs: Any) -> Optional[List[str]]:
-    if not outputs or not isinstance(outputs, (list, tuple)):
-        return None
-    segs = [strip_final_info_marker(s) for s in outputs]
-    full_text = strip_final_info_marker(full)
-    if not segs:
-        return None
-    joined = "".join(segs)
-    if full_text.strip() == joined.strip():
-        return segs
-    if joined and full_text.startswith(joined):
-        suffix = full_text[len(joined):]
-        if suffix.strip():
-            segs[-1] = segs[-1] + suffix
-        return segs
-    return None
+class _BridgeEvent(threading.Event):
+    """Coalesce GA writes until the bridge takes its next snapshot."""
+    def __init__(self, sync):
+        super().__init__()
+        self.sync = sync
+
+    def set(self):
+        if self.is_set(): return
+        super().set()
+        if hub.loop is None:
+            self.sync()
+        else:
+            with contextlib.suppress(RuntimeError):  # loop shutting down
+                hub.loop.call_soon_threadsafe(self.sync)
 
 
 # ─── Empty-turn microcopy (i18n) ───
@@ -185,6 +183,16 @@ def _get_ui_lang() -> str:
         )
     except Exception:
         return "zh"
+
+
+def _usage_label(agent, partial):
+    # Keep the last visible reading while the next API call has no usage yet.
+    with contextlib.suppress(Exception):  # Optional stats must never interrupt streaming.
+        from frontends.cost_tracker import usage_label
+        label = usage_label(agent, partial["turn_started"])
+        if label[0]:
+            partial["usageLabel"] = label
+    return partial.get("usageLabel", ("", ""))
 
 
 def empty_turn_fallback() -> str:
@@ -239,20 +247,22 @@ class Session:
     updated_at: float = field(default_factory=time.time)
     messages: List[dict] = field(default_factory=list)
     msg_seq: int = 0
+    last_output: Any = None
     partial: Optional[dict] = None
     status: str = "idle"  # idle|running|error|cancelled
     agent: Any = None
-    thread: Optional[threading.Thread] = None
     cancel_requested: bool = False
-    active_turn_id: str = ""
     last_error: str = ""
     pinned: bool = False
     untitled: bool = True
     plan_scan_baseline: int = 0
     plan_path: str = ""
-    llm_history: Optional[List[dict]] = None
+    first_message: str = ""
+    first_message_at: float = 0
+    log_refs: List[dict] = field(default_factory=list)
+    has_content: bool = False
     # 该会话绑定的模型下标(mykey.py 配置块顺序,== agent.llmclients 下标)。
-    # None = 未绑定,发消息时回退到全局默认 ui.llmNo,保持旧会话平滑迁移。
+    # None = 未显式选择，保留 GenericAgent 构造时的模型。
     llm_no: Optional[int] = None
     # 当前正在执行的 turn 使用的模型。仅运行期存在，不写入 session JSON。
     running_llm_no: Optional[int] = None
@@ -294,14 +304,6 @@ def _is_desktop_session_id(session_id: Any) -> bool:
     )
 
 
-def _load_plan_baseline(item: dict, msgs: list) -> int:
-    """Persisted per-session baseline (tuiapp_v2: set on /continue, not on preset text)."""
-    base = int(item.get("plan_scan_baseline", 0) or 0)
-    if base >= len(msgs):
-        return 0
-    return max(0, base)
-
-
 def _sanitize_desktop_plan_path(session_id: str, plan_path: str) -> str:
     """Keep only real plan-mode paths; never invent a placeholder path on load."""
     import plan_state
@@ -315,15 +317,14 @@ def _sanitize_desktop_plan_path(session_id: str, plan_path: str) -> str:
 
 class AgentManager:
     def __init__(self):
-        self.lock = threading.RLock()
+        self.lock = threading.Condition()
         self.ga_root = str(DEFAULT_GA_ROOT)
         self.config: Dict[str, Any] = {}
         self.sessions: Dict[str, Session] = {}
-        self._retired_sessions: Dict[str, Session] = {}
+        self._closing: Set[str] = set()
         self._maintenance_token: Optional[str] = None
         self._maintenance_kind: Optional[str] = None
         self._shutdown_requested = False
-        self.active_session_id: Optional[str] = None
         self._sessions_dir = Path(self.ga_root) / "temp" / "desktop_sessions"
         # Legacy monolithic store; migrated into _sessions_dir on first load, then retired.
         self._sessions_file = Path(self.ga_root) / "temp" / "desktop_sessions.json"
@@ -334,20 +335,16 @@ class AgentManager:
         return str(Path(self.ga_root) / "mykey.py")
 
     def _session_dict(self, s: "Session") -> dict:
-        llm_hist = None
-        if s.agent and hasattr(s.agent, 'llmclient'):
-            try: llm_hist = s.agent.llmclient.backend.history
-            except Exception: pass
-        if llm_hist is None:
-            llm_hist = s.llm_history
+        from desktop_history import metadata
         return {"id": s.id, "title": s.title, "cwd": s.cwd,
                 "created_at": s.created_at, "updated_at": s.updated_at,
-                "messages": s.messages, "msg_seq": s.msg_seq,
-                "pinned": s.pinned, "untitled": s.untitled,
+                "msg_seq": s.msg_seq, "pinned": s.pinned, "untitled": s.untitled,
                 "plan_scan_baseline": s.plan_scan_baseline,
-                "plan_path": s.plan_path or "",
-                "llm_no": s.llm_no,
-                "llm_history": llm_hist}
+                "plan_path": s.plan_path or "", "llm_no": s.llm_no,
+                **metadata({"first_message": s.first_message,
+                            "first_message_at": s.first_message_at,
+                            "log_refs": s.log_refs, "has_content": s.has_content,
+                            "messages": s.messages})}
 
     def _session_file(self, sid: str) -> Path:
         return self._sessions_dir / f"{sid}.json"
@@ -358,24 +355,11 @@ class AgentManager:
         task_queue = getattr(agent, "task_queue", None)
         unfinished = int(getattr(task_queue, "unfinished_tasks", 0) or 0)
         agent_running = bool(getattr(agent, "is_running", False))
-        thread_running = bool(session.thread and session.thread.is_alive())
-        return session.status == "running" or unfinished > 0 or agent_running or thread_running
+        return session.status == "running" or unfinished > 0 or agent_running
 
     def _running_session_ids_locked(self) -> List[str]:
-        retired_sessions = getattr(self, "_retired_sessions", {})
-        self._retired_sessions = retired_sessions
-        for sid, retired in list(retired_sessions.items()):
-            if not self._session_has_unfinished_work(retired):
-                retired_sessions.pop(sid, None)
-        running = [
-            sid for sid, session in self.sessions.items()
-            if self._session_has_unfinished_work(session)
-        ]
-        running.extend(
-            sid for sid, session in retired_sessions.items()
-            if self._session_has_unfinished_work(session)
-        )
-        return sorted(set(running))
+        running = {sid for sid, s in self.sessions.items() if self._session_has_unfinished_work(s)}
+        return sorted(running | self._closing)
 
     def _assert_mutation_allowed_locked(self) -> None:
         if getattr(self, "_shutdown_requested", False):
@@ -416,18 +400,15 @@ class AgentManager:
                 raise RuntimeError("maintenance token does not own the active gate")
             self._maintenance_token = None
             self._maintenance_kind = None
+            self.lock.notify_all()
 
     def _persist_session(self, s: "Session", *, strict: bool = False):
-        """Write a single session file. Cost is O(one session), independent of how many
-        sessions exist — this is the fix for the monolithic-file scaling problem."""
+        if not s.has_content: return
         tmp = self._sessions_dir / f"{s.id}.json.tmp"
         try:
             self._sessions_dir.mkdir(parents=True, exist_ok=True)
             with self.lock:
                 data = self._session_dict(s)
-                data["messages"] = copy.deepcopy(data["messages"])
-                if data.get("llm_history"):
-                    data["llm_history"] = copy.deepcopy(data["llm_history"])
             tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
             os.replace(tmp, self._session_file(s.id))
         except Exception as e:
@@ -452,22 +433,18 @@ class AgentManager:
         for s in sessions:
             self._persist_session(s, strict=strict)
 
-    def _session_from_item(self, item: dict) -> "Session":
+    def _session_from_item(self, item: dict) -> Optional["Session"]:
+        from desktop_history import metadata
+        meta = metadata(item)
         item = canonical_session_record(item, default_cwd=self.ga_root)
-        msgs = item["messages"]
-        return Session(id=item["id"], title=item["title"],
-                       cwd=item["cwd"],
-                       created_at=item["created_at"],
-                       updated_at=item["updated_at"],
-                       messages=msgs,
-                       msg_seq=item["msg_seq"],
-                       pinned=item["pinned"],
-                       untitled=item["untitled"],
-                       plan_scan_baseline=_load_plan_baseline(item, msgs),
+        return Session(id=item["id"], title=item["title"], cwd=item["cwd"],
+                       created_at=item["created_at"], updated_at=item["updated_at"],
+                       pinned=item["pinned"], untitled=item["untitled"],
+                       plan_scan_baseline=item["plan_scan_baseline"],
                        plan_path=_sanitize_desktop_plan_path(item["id"], item["plan_path"]),
-                       status="idle", agent=None,
-                       llm_history=item["llm_history"],
-                       llm_no=item["llm_no"])
+                       llm_no=item["llm_no"],
+                       first_message=meta["first_message"], first_message_at=meta["first_message_at"],
+                       log_refs=meta["log_refs"], has_content=meta["has_content"])
 
     def _load_sessions(self):
         # New format: one file per session under temp/desktop_sessions/.
@@ -479,7 +456,11 @@ class AgentManager:
                         if not _is_desktop_session_id(item.get("id")):
                             continue
                         sess = self._session_from_item(item)
+                        if sess is None:
+                            f.write_text(json.dumps(canonical_session_record(item), ensure_ascii=False), encoding="utf-8")
+                            continue
                         self.sessions[sess.id] = sess
+                        self._persist_session(sess)
                     except Exception as e:
                         bridge_print(f"[bridge] load session {f.name} failed: {e}")
         except Exception as e:
@@ -496,75 +477,18 @@ class AgentManager:
                         continue
                     try:
                         sess = self._session_from_item(item)
+                        if sess is None:
+                            continue
                         self.sessions[sess.id] = sess
                         self._persist_session(sess)
                     except Exception as e:
                         bridge_print(f"[bridge] migrate session failed: {e}")
                 # Retire the legacy file so we do not migrate again next launch.
                 with contextlib.suppress(Exception):
-                    self._sessions_file.rename(
-                        self._sessions_file.parent / (self._sessions_file.name + ".migrated"))
+                    self._sessions_file.unlink()
         except Exception as e:
             bridge_print(f"[bridge] migrate sessions failed: {e}")
 
-        if self.sessions:
-            self.active_session_id = max(self.sessions.values(), key=lambda s: s.updated_at).id
-
-    def import_sessions(self, source_dir: str) -> dict:
-        """把 source 的桌面会话合并进当前列表(按 id 去重)。
-
-        兼容两种源格式:新版 temp/desktop_sessions/<id>.json,以及旧版单文件
-        temp/desktop_sessions.json(含已退休的 .migrated)。只落盘新增的会话。
-        """
-        src = Path(source_dir).expanduser().resolve()
-        items: List[dict] = []
-        found = False
-
-        # New per-session format.
-        src_dir = src / "temp" / "desktop_sessions"
-        if src_dir.is_dir():
-            for f in src_dir.glob("*.json"):
-                try:
-                    items.append(json.loads(f.read_text(encoding="utf-8")))
-                    found = True
-                except Exception:
-                    continue
-
-        # Legacy monolithic format (live or already retired).
-        for legacy in (src / "temp" / "desktop_sessions.json",
-                       src / "temp" / "desktop_sessions.json.migrated"):
-            if legacy.is_file():
-                found = True
-                try:
-                    arr = json.loads(legacy.read_text(encoding="utf-8"))
-                    if isinstance(arr, list):
-                        items.extend(x for x in arr if isinstance(x, dict))
-                except Exception:
-                    continue
-
-        if not found:
-            return {"sessionsAdded": 0, "sessionsSkipped": 0, "sessionsFileFound": False}
-
-        added = 0
-        skipped = 0
-        new_sessions: List["Session"] = []
-        with self.mutation():
-            for item in items:
-                sid = item.get("id")
-                if not _is_desktop_session_id(sid) or sid in self.sessions:
-                    skipped += 1
-                    continue
-                try:
-                    sess = self._session_from_item(item)
-                except ValueError:
-                    skipped += 1
-                    continue
-                self.sessions[sid] = sess
-                new_sessions.append(sess)
-                added += 1
-            for sess in new_sessions:
-                self._persist_session(sess)
-        return {"sessionsAdded": added, "sessionsSkipped": skipped, "sessionsFileFound": True}
 
     def _mykey_file(self) -> Path:
         p = Path(self.ga_root) / "mykey.py"
@@ -594,13 +518,6 @@ class AgentManager:
     def _format_py_dict(d: dict) -> str:
         lines = [f"    '{k}': {json.dumps(v, ensure_ascii=False)}," if isinstance(v, str) else f"    '{k}': {v}," for k, v in d.items()]
         return "{\n" + "\n".join(lines) + "\n}"
-
-    def _invalidate_mykey_cache(self) -> None:
-        self.ensure_ga_import_path()
-        sys.modules.pop("mykey", None)
-        with contextlib.suppress(Exception):
-            import llmcore
-            llmcore._mykey_mtime = None
 
     def _profile_keys(self) -> List[str]:
         self.ensure_ga_import_path()
@@ -679,34 +596,15 @@ class AgentManager:
 
     def _save_mykey_text(self, text: str) -> list:
         self._mykey_file().write_text(text, encoding="utf-8")
-        self._invalidate_mykey_cache()
-        self._reload_live_agents()
-        return self.list_model_profiles()
-
-    def _reload_live_agents(self) -> None:
-        """mykey.py 改动后，强制所有活着的会话 agent 重建 LLM session，让新 key/模型
-        立即生效（无需重启）。重建保留对话 history（agentmain 内部用 oldhistory 接回）。
-
-        纯 bridge 侧实现，不改 agentmain：每次调 agent.load_llm_sessions() 前，把
-        llmcore 的全局 mtime 标志清空（与 _invalidate_mykey_cache 同一手法），使其内部
-        reload_mykeys() 报告 changed=True、从而真正重建——否则刷新模型列表等路径会先
-        消费掉变更标志，常驻 agent 的 load_llm_sessions 会因 changed=False 跳过重建。"""
-        self.ensure_ga_import_path()
-        try:
-            import llmcore
-        except Exception:
-            return
         with self.lock:
-            agents = [s.agent for s in self.sessions.values() if getattr(s, "agent", None) is not None]
-        for agent in agents:
-            fn = getattr(agent, "load_llm_sessions", None)
-            if not callable(fn):
-                continue
-            try:
-                llmcore._mykey_mtime = None   # 让本次 reload_mykeys() 视为“已变更”，触发真正重建
-                fn()
-            except Exception as e:
-                bridge_print(f"[bridge] reload live agent failed: {e}")
+            for sess in self.sessions.values():
+                if sess.agent is not None:
+                    try:
+                        sess.agent.list_llms()
+                        emit_session_state(sess, sess.status)
+                    except Exception as e:
+                        bridge_print(f"[model reload] {sess.id}: {e}")
+        return self.list_model_profiles()
 
     def add_model_profile(self, data: dict) -> dict:
         cfg = self._build_cfg(data)
@@ -775,13 +673,63 @@ class AgentManager:
             agentmain = importlib.import_module("agentmain")
             GA = getattr(agentmain, "GenericAgent")
             agent = GA()
-            agent.inc_out = True
+            if sess.llm_no is not None and sess.llm_no != agent.llm_no:
+                agent.next_llm(int(sess.llm_no))
+            sess.llm_no = agent.llm_no
+            if sess.has_content:
+                from desktop_history import restore_agent, display_messages
+                meta = restore_agent(agent, self.ga_root, self._session_dict(sess))
+                sess.log_refs = meta["log_refs"]
+                sess.messages = display_messages(agent.all_outputs)
+                sess.msg_seq = len(sess.messages)
+                sess.last_output = agent.all_outputs[-1] if agent.all_outputs else None
+            agent.suggest_mode = getattr(sess, "suggest_mode", "off")
             agent.verbose = True
-            threading.Thread(target=agent.run, daemon=True, name=f"GA-{sess.id}").start()
+            sess.agent = agent
+            agent.updated = _BridgeEvent(lambda: self._sync_outputs(sess))
+            def run():
+                agent.run()
+                with self.lock:
+                    self._closing.discard(sess.id)
+                    self.lock.wait_for(lambda: self._maintenance_token is None)
+                    if self.sessions.get(sess.id) is sess:
+                        self.delete_session(sess.id, exited=True)
+            threading.Thread(target=run, daemon=True, name=f"GA-{sess.id}").start()
+            from frontends import hub
+            hub.connect(agent, f"desktop-{sess.id}",
+                        put_task=lambda text: self._hub_command(sess, "put", text),
+                        abort=lambda: self._hub_command(sess, "abort"),
+                        llm=lambda no=None: self._hub_command(sess, "llm", no))
             return agent
         finally:
             with contextlib.suppress(Exception):
                 os.chdir(old_cwd)
+
+    def _hub_command(self, sess: Session, op: str, text=None):
+        """Use the same entrance as Desktop; Hub reads state/output directly from GA."""
+        try:
+            with self.mutation():
+                if self.sessions.get(sess.id) is not sess:
+                    return {"error": "session deleted", "code": "gone"}
+                if op == "put":
+                    if not isinstance(text, str) or not text.strip():
+                        return {"error": "text must be non-empty", "code": "badop"}
+                    if self._session_has_unfinished_work(sess):
+                        return {"error": "session is busy", "code": "busy"}
+                    return self.submit_prompt(sess.id, text)
+                if op == "llm":
+                    agent = sess.agent
+                    if text is None:
+                        return {"cur": agent.llm_no, "items": [n for _, n, _ in agent.list_llms()]}
+                    if self._session_has_unfinished_work(sess):
+                        return {"error": "session is busy", "code": "busy"}
+                    if type(text) is not int or not 0 <= text < len(agent.list_llms()):
+                        return {"error": f"no llm #{text}", "code": "badop"}
+                    self.set_session_model(sess.id, text)
+                    return {"ok": 1, "cur": agent.llm_no}
+                return self.cancel(sess.id)
+        except MaintenanceConflict as exc:
+            return {"error": str(exc), "code": "busy"}
 
     @staticmethod
     def _base_display_name(var: str, cfg: Optional[dict]) -> str:
@@ -824,20 +772,19 @@ class AgentManager:
             cfg = mk.get(k) if isinstance(mk.get(k), dict) else {}
             if "mixin" in k:
                 all_mixin_members.update(str(m) for m in (cfg.get("llm_nos") or []))
-        active = self.config.get("llmNo", 0)
         out = []
         for i, k in enumerate(keys):
             cfg = mk.get(k) if isinstance(mk.get(k), dict) else {}
             if "mixin" in k:
                 members = [str(m) for m in (cfg.get("llm_nos") or [])]
-                out.append({"id": i, "varName": k, "kind": "mixin", "name": "",
-                            "members": members, "active": i == active})
+                out.append({"id": i, "varName": k, "kind": "mixin", "name": str(cfg.get("name") or k),
+                            "members": members})
             else:
                 name = self._base_display_name(k, cfg)
                 out.append({"id": i, "varName": k, "kind": "native", "name": name,
                             "model": cfg.get("model", ""),
                             "group": "native" if "native" in k else "std",
-                            "inMixin": name in all_mixin_members, "active": i == active})
+                            "inMixin": name in all_mixin_members})
         return out
 
     def add_to_mixin(self, profile_id: int) -> dict:
@@ -905,14 +852,14 @@ class AgentManager:
     def _live_model(sess: Session) -> Optional[dict]:
         """该会话 agent 当前真正在用的模型(渠道组会随故障转移变化)。
         agent 还没建(没跑过 turn)时返回静态绑定信息,前端据 llmNo 回显选择器。
-        llmNo: 始终以 sess.llm_no 为权威(用户选择),agent.llm_no 在初始化窗口可能滞后。"""
+        已创建的 agent 是模型选择的唯一来源。"""
         ag = getattr(sess, "agent", None)
         if ag is None:
             return {"current": None, "isMixin": False, "llmNo": sess.llm_no,
                     "runningLlmNo": sess.running_llm_no, "runningModel": sess.running_model}
         try:
             back = ag.llmclient.backend
-            live_no = sess.llm_no if sess.llm_no is not None else getattr(ag, "llm_no", 0)
+            live_no = sess.llm_no = ag.llm_no
             if "Mixin" in type(back).__name__:
                 return {"current": back.current_name, "isMixin": True, "llmNo": live_no,
                         "runningLlmNo": sess.running_llm_no, "runningModel": sess.running_model}
@@ -929,6 +876,7 @@ class AgentManager:
             "title": sess.title,
             "cwd": sess.cwd,
             "status": sess.status,
+            "loaded": sess.agent is not None,
             "createdAt": sess.created_at,
             "updatedAt": sess.updated_at,
             "lastError": sess.last_error,
@@ -947,20 +895,24 @@ class AgentManager:
         msg = {"id": sess.msg_seq, "role": role, "content": content, "ts": time.time()}
         msg.update(extra)
         sess.messages.append(msg)
+        if role == "user":
+            from desktop_history import preview
+            if not sess.first_message:
+                sess.first_message = preview(content)
+                sess.first_message_at = msg["ts"]
+            sess.has_content = True
         sess.updated_at = time.time()
         if role == "user" and content.strip() and sess.title == "New chat":
             sess.title = content.strip().replace("\n", " ")[:40]
         self._persist_session(sess)
         return msg
 
-    def create_session(self, cwd: Optional[str] = None) -> Session:
+    def create_session(self, cwd: Optional[str] = None, llm_no=None) -> Session:
         sid = "sess-" + uuid.uuid4().hex[:12]
-        sess = Session(id=sid, cwd=str(cwd or self.ga_root), llm_no=_global_default_llm_no())
+        sess = Session(id=sid, cwd=str(cwd or self.ga_root), llm_no=llm_no)
         with self.mutation():
             self.sessions[sid] = sess
-            self.active_session_id = sid
             emit_session_state(sess, "created")
-            self._persist_session(sess)
         return sess
 
     def get_session(self, sid: str) -> Session:
@@ -970,24 +922,22 @@ class AgentManager:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
             return sess
 
-    def delete_session(self, sid: str) -> dict:
+    def delete_session(self, sid: str, *, exited=False) -> dict:
         with self.mutation():
             sess = self.sessions.pop(sid, None)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            if self.active_session_id == sid:
-                self.active_session_id = next(iter(self.sessions), None)
-            # Retire the turn identity before aborting so a late runner cannot
-            # persist and resurrect the deleted session file.
-            sess.cancel_requested = True
-            sess.active_turn_id = ""
             sess.status = "cancelled"
-            sess.partial = None
-            if sess.agent and hasattr(sess.agent, "abort"):
-                with contextlib.suppress(Exception):
-                    sess.agent.abort()
-            if self._session_has_unfinished_work(sess):
-                self._retired_sessions[sid] = sess
+            if agent := sess.agent:
+                from frontends import suggest
+                suggest.set_loop(agent)
+                if not exited:
+                    self._closing.add(sid)
+                    with contextlib.suppress(Exception):
+                        agent.abort()
+                    agent.task_queue.put('exit')
+                if peer := getattr(agent, "_hub", None):
+                    peer.close()
             emit_session_state(sess, "closed")
             self._delete_session_file(sid)
             _purge_session_uploads(sid)
@@ -1005,8 +955,11 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            if sess.status == "running":
+            if sess.agent: self._sync_outputs(sess)
+            if self._session_has_unfinished_work(sess):
                 raise web.HTTPConflict(text=json.dumps({"error": "session is already running"}, ensure_ascii=False), content_type="application/json")
+            empty = _consume_e2e_next_turn() == "empty"
+            if not empty and sess.agent is None: self.restore_context(sid)
             extra = {}
             if image_ids:
                 extra["image_ids"] = image_ids
@@ -1017,239 +970,84 @@ class AgentManager:
             if image_metas:
                 extra["images"] = image_metas
             user_msg = self.add_message(sess, "user", prompt, **extra)
-            turn_id = uuid.uuid4().hex
-            sess.status = "running"
-            sess.cancel_requested = False
-            sess.active_turn_id = turn_id
-            sess.last_error = ""
-            _turn_start = time.time()
-            sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": _turn_start, "partial": True,
-                            "turn_started": _turn_start,  # stable turn-start clock (ts gets bumped on each stream chunk)
-                            "curr_turn": 0, "turn_segs": []}  # turn_segs[i]=第i轮全文(权威结构化,前端按轮渲染);content保留双轮兜底
-            image_paths = [m["path"] for m in (image_metas or []) if m.get("path")]
-            t = threading.Thread(
-                target=self.run_agent_turn,
-                args=(sess, agent_prompt, image_paths or None, turn_id),
-                daemon=True,
-                name=f"Turn-{sid}",
-            )
-            sess.thread = t
-            t.start()
-            seq = sess.msg_seq
-        emit_session_state(sess, "running")
-        return {"ok": True, "sessionId": sid, "accepted": True, "userMessageId": user_msg["id"], "seq": seq}
-
-    @staticmethod
-    def _patch_chat_for_images(client, image_paths):
-        """Monkey-patch backend.ask to inject base64 image blocks on the first LLM call."""
-        import base64 as b64, mimetypes
-        try:
-            from llmcore import NativeToolClient
-        except ImportError:
-            return
-        if not isinstance(client, NativeToolClient):
-            return
-        backend = client.backend
-        original_ask = backend.ask
-
-        _VISION_MIMES = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
-
-        def patched_ask(msg):
-            try:
-                del backend.ask
-            except AttributeError:
-                backend.ask = original_ask
-            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
-                for p in image_paths:
-                    try:
-                        mime = mimetypes.guess_type(p)[0] or 'image/png'
-                        if mime not in _VISION_MIMES:
-                            # Unsupported image format (e.g. SVG) — inject as text path reference
-                            msg["content"].append({"type": "text", "text": f"[attached file: {p}]"})
-                            continue
-                        with open(p, 'rb') as f:
-                            raw = f.read()
-                        data = b64.b64encode(raw).decode()
-                        msg["content"].append({"type": "image", "source": {"type": "base64", "media_type": mime, "data": data}})
-                    except Exception:
-                        pass
-            resp = yield from original_ask(msg)
-            return resp
-
-        backend.ask = patched_ask
-
-    def run_agent_turn(
-        self,
-        sess: Session,
-        prompt: str,
-        images: Optional[list] = None,
-        turn_id: str = "",
-    ):
-        def turn_state() -> tuple[bool, bool]:
-            with self.lock:
-                return sess.active_turn_id == turn_id, sess.cancel_requested
-
-        try:
-            is_current, _ = turn_state()
-            if not is_current:
-                return
-            if _consume_e2e_next_turn() == "empty":
-                with self.lock:
-                    if sess.active_turn_id != turn_id:
-                        return
-                    sess.partial = None
-                    self.add_message(sess, "assistant", empty_turn_fallback())
-                    sess.running_llm_no = None
-                    sess.running_model = None
-                    sess.status = "idle"
-                    sess.active_turn_id = ""
-                    sess.last_error = ""
-                emit_session_state(sess, "idle")
-                return
-            if sess.agent is None:
-                sess.agent = self.make_agent(sess)
-                if sess.llm_history:
-                    try:
-                        sess.agent.llmclient.backend.history = sess.llm_history
-                    except Exception:
-                        pass
-            agent = sess.agent
-            # 模型取会话绑定 sess.llm_no,未绑定回退全局默认。切换走 set_session_model。
-            no = sess.llm_no if sess.llm_no is not None else _global_default_llm_no()
-            if no is not None and hasattr(agent, "next_llm"):
-                with contextlib.suppress(Exception):
-                    agent.next_llm(int(no))
-            with self.lock:
-                sess.running_llm_no = getattr(agent, "llm_no", no)
-                try:
-                    running_backend = agent.llmclient.backend
-                    sess.running_model = str(
-                        getattr(running_backend, "current_name", None)
-                        or getattr(running_backend, "name", None)
-                        or getattr(running_backend, "model", None)
-                        or ""
-                    ) or None
-                except Exception:
-                    sess.running_model = None
-            if images:
-                self._patch_chat_for_images(agent.llmclient, images)
-            full = ""
-            done_outputs = None  # done时agent给的全量轮文本(turn_resps.copy())
-            if hasattr(agent, "put_task"):
-                display_q = agent.put_task(prompt, images=images or [])
-                pieces = []
-                import queue as _queue
-                while True:
-                    is_current, is_cancelled = turn_state()
-                    if not is_current:
-                        return
-                    if is_cancelled:
-                        break
-                    try:
-                        item = display_q.get(timeout=1.0)
-                    except _queue.Empty:
-                        continue
-                    if isinstance(item, dict):
-                        if item.get("next"):
-                            text = str(item["next"])
-                            pieces.append(text)
-                            with self.lock:
-                                if sess.partial is not None and sess.active_turn_id == turn_id:
-                                    sess.partial["content"] = "".join(pieces) if getattr(agent, "inc_out", False) else text
-                                    sess.partial["ts"] = time.time()
-                                    sess.updated_at = time.time()
-                                    # 轨道2: bridge 归一化为前端直接可渲染的 0 基 turn_segs；outputs=turn_resps[-2:]
-                                    _t = int(item.get("turn", 0) or 0)
-                                    _outs = item.get("outputs") or []
-                                    _idx = max(0, _t - 1)
-                                    sess.partial["curr_turn"] = _idx
-                                    _segs = sess.partial["turn_segs"]
-                                    while len(_segs) <= _idx:
-                                        _segs.append("")
-                                    if _outs:
-                                        _segs[_idx] = str(_outs[-1])
-                                        if len(_outs) >= 2 and _idx >= 1:
-                                            _segs[_idx - 1] = str(_outs[-2])
-                                    # Push partial to frontend via WS for real-time streaming
-                                    hub.emit({"type": "partial-update", "sessionId": sess.id,
-                                              "content": sess.partial["content"],
-                                              "turn_segs": list(_segs), "curr_turn": _idx})
-                        if "done" in item:
-                            full = strip_final_info_marker(item.get("done") or "")
-                            done_outputs = normalize_final_turn_segs(full, item.get("outputs"))  # done时=turn_resps.copy()全量轮
-                            if done_outputs:
-                                with self.lock:
-                                    if sess.partial is not None and sess.active_turn_id == turn_id:
-                                        sess.partial["content"] = full
-                                        sess.partial["ts"] = time.time()
-                                        sess.partial["updatedAt"] = sess.partial["ts"] if "updatedAt" in sess.partial else sess.partial.get("updatedAt")
-                                        sess.partial["curr_turn"] = max(0, len(done_outputs) - 1)
-                                        sess.partial["turn_segs"] = list(done_outputs)
-                                        sess.updated_at = time.time()
-                            break
-                    else:
-                        pieces.append(str(item))
-                if not full and pieces:
-                    full = pieces[-1] if not getattr(agent, "inc_out", False) else "".join(pieces)
+            self._begin_turn(sess)
+            if empty:
+                self._finish_turn(sess, [])
             else:
-                full = "GenericAgent object has no put_task method"
-            is_current, is_cancelled = turn_state()
-            if not is_current:
-                return
-            if not full:
-                full = empty_turn_fallback()
-            if is_cancelled:
-                with self.lock:
-                    sess.partial = None
-                    sess.running_llm_no = None
-                    sess.running_model = None
-                    if sess.active_turn_id == turn_id:
-                        sess.active_turn_id = ""
-                    # Ensure status stays cancelled (don't overwrite)
-                    if sess.status != "cancelled":
-                        sess.status = "cancelled"
-                    sess.updated_at = time.time()
-                emit_session_state(sess, "cancelled")
-                return
-            with self.lock:
-                if sess.active_turn_id != turn_id:
+                image_paths = [m["path"] for m in (image_metas or []) if m.get("path")]
+                try: sess.agent.put_task(agent_prompt, images=image_paths, with_queue=False)
+                except Exception as exc: self._finish_turn(sess, [], exc)
+            return {"ok": True, "sessionId": sid, "accepted": True, "userMessageId": user_msg["id"], "seq": sess.msg_seq}
+
+    def _begin_turn(self, sess):
+        agent, now = sess.agent, time.time()
+        sess.status = "running"
+        sess.cancel_requested, sess.last_error = False, ""
+        sess.partial = {"id": sess.msg_seq + 1, "role": "assistant", "content": "", "ts": now,
+                        "partial": True, "turn_started": now, "curr_turn": 0, "turn_segs": []}
+        if agent:
+            sess.running_llm_no = agent.llm_no
+            backend = getattr(getattr(agent, "llmclient", None), "backend", None)
+            sess.running_model = next((str(getattr(backend, k)) for k in ("current_name", "name", "model")
+                                       if getattr(backend, k, None)), None)
+            log_path = getattr(agent, "log_path", None)
+            if log_path and not any(r["name"] == Path(log_path).name for r in sess.log_refs):
+                from desktop_history import preview
+                sess.log_refs.append({"name": Path(log_path).name, "started_at": now,
+                                      "first_message": preview(sess.messages[-1]["content"])})
+                self._persist_session(sess)
+        emit_session_state(sess, "running")
+
+    def _sync_outputs(self, sess):
+        with self.lock:
+            if self.sessions.get(sess.id) is not sess: return
+            agent = sess.agent
+            agent.updated.clear()
+            records = agent.all_outputs
+            i = len(records)
+            while i and records[i - 1] is not sess.last_output: i -= 1
+            for record in records[i:]:
+                done = record.get("done", True)
+                if done: sess.last_output = record
+                if sess.cancel_requested:
+                    sess.cancel_requested = not done
+                    continue
+                if not sess.partial:
+                    self.add_message(sess, "user", record["input"])
+                    self._begin_turn(sess)
+                steps = list(record["outputs"])
+                if not done:
+                    if steps: self._stream(sess, steps)
                     return
-                turn_started = sess.partial.get("turn_started") if sess.partial else None
-                sess.partial = None
-                full = strip_final_info_marker(full)
-                import plan_state
+                if record.get("error"):
+                    steps.append(f"\n```\n{record['error']}\n```")
+                self._finish_turn(sess, steps)
+
+    def _stream(self, sess, steps):
+        partial = sess.partial
+        data = dict(content="".join(steps), turn_segs=steps, curr_turn=len(steps)-1)
+        sess.updated_at = time.time()
+        partial.update(ts=sess.updated_at, **data)
+        hub.emit({"type": "partial-update", "sessionId": sess.id, **data,
+                  "turn_started": partial["turn_started"], "usageLabel": _usage_label(sess.agent, partial)})
+
+    def _finish_turn(self, sess, steps, error=None):
+        import plan_state
+        steps = [strip_final_info_marker(s) for s in steps]
+        if not any(steps): steps = [empty_turn_fallback()]
+        full = "".join(steps)
+        if not error:
+            with contextlib.suppress(Exception):
                 plan_state.sync_plan_path_from_text(sess, full, sess.cwd or self.ga_root)
-                # 轨道2: 落库时带结构化全量轮(权威turn_segs),前端按轮渲染;content保留兜底
-                _final_segs = normalize_final_turn_segs(full, done_outputs)
-                msg_extra = {}
-                if _final_segs:
-                    msg_extra["turn_segs"] = _final_segs
-                if turn_started:
-                    msg_extra["executionMs"] = round((time.time() - turn_started) * 1000)
-                self.add_message(sess, "assistant", full, **msg_extra)
-                try: sess.llm_history = json.loads(json.dumps(agent.llmclient.backend.history, ensure_ascii=False, default=str))
-                except Exception: pass
-                sess.running_llm_no = None
-                sess.running_model = None
-                sess.status = "idle"
-                sess.active_turn_id = ""
-                sess.last_error = ""
-            emit_session_state(sess, "idle")
-        except Exception as e:
-            tb = traceback.format_exc()
-            with self.lock:
-                if sess.active_turn_id != turn_id:
-                    return
-                sess.partial = None
-                sess.running_llm_no = None
-                sess.running_model = None
-                sess.status = "error"
-                sess.active_turn_id = ""
-                sess.last_error = str(e)
-                self.add_message(sess, "error", str(e))
-            bridge_print(f"[turn] error: {e}")
-            print(tb, file=sys.stderr)
-            emit_session_state(sess, "error")
+            self.add_message(sess, "assistant", full, turn_segs=steps,
+                             usageLabel=_usage_label(sess.agent, sess.partial),
+                             executionMs=round((time.time() - sess.partial["turn_started"]) * 1000))
+        else:
+            self.add_message(sess, "error", str(error))
+        sess.partial = sess.running_llm_no = sess.running_model = None
+        sess.last_error = str(error or "")
+        sess.status = "error" if error else "idle"
+        emit_session_state(sess, sess.status)
 
     def messages(self, sid: str, after: int = 0, limit: int = 200) -> dict:
         with self.lock:
@@ -1265,7 +1063,8 @@ class AgentManager:
                 "status": sess.status,
                 "hasUnfinishedWork": self._session_has_unfinished_work(sess),
                 "messages": msgs,
-                "partial": dict(sess.partial) if sess.partial else None,
+                "partial": dict(sess.partial, usageLabel=_usage_label(sess.agent, sess.partial))
+                           if sess.partial else None,
                 "plan": plan_state.desktop_plan_payload_from_session(sess, self.ga_root),
                 "msgSeq": sess.msg_seq,
                 "updatedAt": sess.updated_at,
@@ -1289,7 +1088,8 @@ class AgentManager:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            sess.cancel_requested = True
+            sess.cancel_requested = self._session_has_unfinished_work(sess)
+            sess.running_llm_no = sess.running_model = None
             if sess.agent and hasattr(sess.agent, "abort"):
                 with contextlib.suppress(Exception):
                     sess.agent.abort()
@@ -1299,66 +1099,50 @@ class AgentManager:
             if partial_text:
                 self.add_message(sess, "assistant", partial_text, stopped=True)
             sess.status = "cancelled"
-            sess.active_turn_id = ""
             sess.partial = None
             sess.updated_at = time.time()
         emit_session_state(sess, "cancelled")
         return {"ok": True, "sessionId": sid}
 
     def restore_context(self, sid: str) -> dict:
-        with self.lock:
-            sess = self.sessions.get(sid)
-            if not sess:
-                raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
+        # Serialize publication with mutations: concurrent clicks cannot create duplicate GAs.
+        with self.mutation():
+            sess = self.get_session(sid)
             if sess.agent is not None:
-                return {"ok": True, "sessionId": sid, "restored": False, "reason": "agent already alive"}
-        agent = self.make_agent(sess)
-        # 恢复 agent 时按会话绑定 seed 模型(未绑定则全局默认),保持显示/使用一致。
-        no = sess.llm_no if sess.llm_no is not None else _global_default_llm_no()
-        if no is not None and hasattr(agent, "next_llm"):
-            with contextlib.suppress(Exception):
-                agent.next_llm(int(no))
-        if sess.llm_history:
+                return {"ok": True, "sessionId": sid, "restored": False, "loaded": True}
             try:
-                agent.llmclient.backend.history = sess.llm_history
-            except Exception as e:
-                bridge_print(f"[bridge] restore llm_history failed: {e}")
-        else:
-            history = []
-            for m in sess.messages:
-                role = m.get("role")
-                content = m.get("content", "")
-                if role == "user":
-                    history.append({"role": "user", "content": [{"type": "text", "text": content}]})
-                elif role == "assistant":
-                    history.append({"role": "assistant", "content": [{"type": "text", "text": content}]})
-            if history:
-                try:
-                    agent.llmclient.backend.history = history
-                except Exception as e:
-                    bridge_print(f"[bridge] inject history failed: {e}")
-        with self.lock:
-            sess.agent = agent
+                self.make_agent(sess)
+            except FileNotFoundError:
+                # No source remains: omit the record, without deleting its metadata file.
+                self.sessions.pop(sid, None)
+                raise web.HTTPNotFound(text=json.dumps({"error": "history source no longer exists"}), content_type="application/json")
+            except Exception as exc:
+                sess.last_error = str(exc)
+                raise web.HTTPInternalServerError(text=json.dumps({"error": str(exc)}), content_type="application/json")
             sess.status = "idle"
-        return {"ok": True, "sessionId": sid, "restored": True, "messageCount": len(sess.llm_history or sess.messages)}
+            sess.last_error = ""
+            self._persist_session(sess)
+            return {"ok": True, "sessionId": sid, "restored": True, "loaded": True,
+                    "messageCount": len(sess.messages)}
 
     def set_session_model(self, sid: str, llm_no: int) -> dict:
         """Bind a model to a session.
 
-        An idle agent switches immediately. A running turn keeps its captured client;
-        the new binding is applied at the start of the next turn.
+        Existing agents own selection; running turns ignore switch requests.
         """
         with self.mutation():
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            sess.llm_no = int(llm_no)
-            if (sess.status != "running" and sess.agent is not None
-                    and hasattr(sess.agent, "next_llm")):
-                with contextlib.suppress(Exception):
+            if sess.status != "running":
+                if sess.agent is None:
+                    sess.llm_no = int(llm_no)
+                else:
                     sess.agent.next_llm(int(llm_no))
+                    sess.llm_no = sess.agent.llm_no
             sess.updated_at = time.time()
             self._persist_session(sess)
+        emit_session_state(sess, "model")
         return {"ok": True, "sessionId": sid, "llmNo": sess.llm_no, "model": self._live_model(sess)}
 
 
@@ -1383,7 +1167,7 @@ def normalize_prompt(prompt: Any, images: Optional[list] = None):
                 text_parts.append(str(part.get("text") or part.get("content") or ""))
         prompt = "\n".join([p for p in text_parts if p])
 
-    return str(prompt or ""), []
+    return re.sub(r"^\s*/btw\s+", "", str(prompt or "")), []
 
 
 manager = AgentManager()
@@ -1424,7 +1208,7 @@ hub = WsHub()
 
 
 # ---------------------------------------------------------------------------
-# Service management (hub.pyw core + WS notify)
+# Service management (service_manager.pyw core + WS notify)
 # ---------------------------------------------------------------------------
 
 _SKIP = frozenset({"goal_mode.py", "chatapp_common.py", "tuiapp.py", "qtapp.py"})
@@ -1471,12 +1255,9 @@ def discover_extra_services(ga_root: Path) -> List[dict]:
         out.append({
             "id": "reflect/scheduler.py",
             "cmd": [sys.executable, "agentmain.py", "--reflect", "reflect/scheduler.py"],
+            "shared": True, "singleton_port": 45762,
         })
-    # conductor 跟 scheduler 一样,bridge 启动时自动拉起。--no-browser 是关键:
-    # conductor.py 默认会用 webbrowser.open 在用户浏览器弹一个 8900 端口 UI,
-    # 桌面版自启时不需要这个独立 UI(用户从「指挥家」页直接访问)。
-    # The desktop conductor evolves with this bridge. Keep both package-owned and inject the
-    # external core through GA_ROOT instead of executing arbitrary UI glue from that checkout.
+    # Shared services may be launched, but never owned by the desktop.
     conductor = APP_DIR / "conductor.py"
     if conductor.is_file():
         conductor_port = _configured_conductor_port()
@@ -1489,7 +1270,7 @@ def discover_extra_services(ga_root: Path) -> List[dict]:
                 "--port",
                 str(conductor_port),
             ],
-            "port": conductor_port,
+            "port": conductor_port, "shared": True,
         })
     return out
 
@@ -1502,6 +1283,23 @@ def _port_alive(port: Optional[int]) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.settimeout(0.3)
         return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _shared_service_alive(svc: dict) -> bool:
+    port = svc.get("singleton_port")
+    if not port:
+        return _port_alive(svc.get("port"))
+    # Scheduler's lock socket never accepts: probing with connect fills its backlog.
+    import errno
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE or getattr(exc, "winerror", None) == 10048:
+                return True
+            raise
+    return False
 
 
 def _mem_mb(pid: Optional[int]) -> Optional[int]:
@@ -1562,7 +1360,7 @@ def _classify_log_error(line: str) -> tuple[str, str] | None:
 
 
 class ServiceManager:
-    """hub.pyw ServiceManager + HTTP/WS glue."""
+    """service_manager.pyw ServiceManager + HTTP/WS glue."""
 
     def __init__(self, ga_root: str, emit_fn):
         self.lock = threading.RLock()
@@ -1606,19 +1404,20 @@ class ServiceManager:
                 result["warning"] = (line[:300], key)
         return result
 
-    def _log_tail(self, sid: str, n: int = 3) -> str:
-        """Legacy: return last fatal error line for lastError field."""
-        scan = self._scan_errors(sid, n=20)
-        if scan["fatal"]:
-            return scan["fatal"][0]
-        buf = self.buffers.get(sid)
-        if not buf:
-            return ""
-        lines = [ln.strip() for ln in list(buf)[-n:] if ln.strip()]
-        return lines[-1][:300] if lines else ""
-
     def _state(self, sid: str, *, err: str = "") -> dict:
         proc = self.procs.get(sid)
+        svc = self._catalog.get(sid, {})
+        if svc.get("shared"):
+            running = _shared_service_alive(svc)
+            failed = proc is not None and proc.poll() is not None and not running
+            error = "" if running else err or (f"exit code {proc.returncode}" if failed else "")
+            return {
+                "id": sid, "status": "running" if running else "error" if error else "offline",
+                "running": running, "owned": False, "external": running,
+                "portConflict": False, "port": svc.get("port") or svc.get("singleton_port"),
+                "pid": None, "lastError": error, "errorKey": "",
+                "lastWarning": "", "warningKey": "",
+            }
         owned = proc is not None and proc.poll() is None
         running = owned
         status = "running" if owned else "offline"
@@ -1674,10 +1473,6 @@ class ServiceManager:
             "warningKey": warning_key,
         }
 
-    def list_state(self) -> List[dict]:
-        with self.lock:
-            return [self._state(sid) for sid in sorted(self._im_catalog)]
-
     def running_managed_ids(self) -> List[str]:
         with self.lock:
             return [
@@ -1705,7 +1500,11 @@ class ServiceManager:
         item["name"] = sid
         item["memMb"] = _mem_mb(item.get("pid"))
         item["cpuPct"] = _cpu_pct(item.get("pid"))
-        item["managed"] = True
+        item["managed"] = not self._catalog[sid].get("shared", False)
+        if sid == "reflect/scheduler.py":
+            proc = self.procs.get(sid)
+            item["canStop"] = proc is not None and proc.poll() is None
+        item["canStart"] = True
         return item
 
     def list_panel_state(self) -> List[dict]:
@@ -1740,6 +1539,8 @@ class ServiceManager:
             svc = self._catalog.get(sid)
             if not svc:
                 raise KeyError(sid)
+            if svc.get("shared"):
+                return self._ensure_shared(sid, svc)
             proc = self.procs.get(sid)
             if proc is not None and proc.poll() is None:
                 return {"ok": True, "service": self._managed_state(sid)}
@@ -1781,6 +1582,31 @@ class ServiceManager:
                 return {"ok": False, "error": item["lastError"] or "start_failed", "service": item}
             return {"ok": True, "service": item}
 
+    def _ensure_shared(self, sid: str, svc: dict) -> dict:
+        if not _shared_service_alive(svc):
+            proc = self.procs.get(sid)
+            if proc is None or proc.poll() is not None:
+                kw = dict(cwd=str(self.ga_root), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          env={**os.environ, "GA_ROOT": str(self.ga_root)})
+                if sys.platform == "win32":
+                    kw["creationflags"] = (subprocess.DETACHED_PROCESS |
+                                           subprocess.CREATE_NEW_PROCESS_GROUP)
+                else:
+                    kw["start_new_session"] = True
+                proc = subprocess.Popen(svc["cmd"], **kw)
+                self.procs[sid] = proc  # Keep the handle for an explicit scheduler stop.
+            deadline = time.monotonic() + 10
+            while not _shared_service_alive(svc) and time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    break
+                time.sleep(.1)
+        item = self._managed_state(sid)
+        if not item["running"] and not item["lastError"]:
+            item = self._managed_state(sid, err="service not ready")
+        self._emit({"type": "service.changed", "service": item})
+        return {"ok": item["running"], "error": item["lastError"], "service": item}
+
     def autostart_extras(self) -> None:
         """Auto-start non-IM services on bridge boot. Currently:
           - reflect/scheduler.py (drives L4 archive cron every 12h).
@@ -1795,6 +1621,8 @@ class ServiceManager:
 
     def stop_all_extras(self) -> None:
         for sid in sorted(set(self._catalog) - set(self._im_catalog)):
+            if self._catalog[sid].get("shared"):
+                continue
             with contextlib.suppress(Exception):
                 self.stop_service(sid)
 
@@ -1814,11 +1642,9 @@ class ServiceManager:
         return bool(buf) and any("Exception in thread conductor-agent" in ln for ln in buf)
 
     def restart_broken_extras(self) -> None:
-        """mykey 被整体重写(导入密钥/编辑渠道配置)后,只重启「已经坏掉」的
-        conductor/scheduler。健康运行中的进程不动——它们会在下个任务靠自身 mtime
-        热重载新 key,强行重启反而会打断正在跑的任务。"""
+        """Retry failed owned extras after configuration changes; never restart shared services."""
         for sid in sorted(set(self._catalog) - set(self._im_catalog)):
-            if not self._extra_is_broken(sid):
+            if self._catalog[sid].get("shared") or not self._extra_is_broken(sid):
                 continue
             with contextlib.suppress(Exception):
                 self.stop_service(sid)
@@ -1833,8 +1659,12 @@ class ServiceManager:
         with self.lock:
             if sid not in self._catalog:
                 raise KeyError(sid)
-            self._stopping.add(sid)
             proc = self.procs.get(sid)
+            if self._catalog[sid].get("shared") and not (
+                sid == "reflect/scheduler.py" and proc is not None and proc.poll() is None
+            ):
+                return {"ok": False, "error": "not_owned", "service": self._managed_state(sid)}
+            self._stopping.add(sid)
             stop_error = ""
             if proc and proc.poll() is None:
                 try:
@@ -2070,7 +1900,6 @@ async def status_handler(request):
         "gaRoot": manager.ga_root,
         "mykeyPath": manager.mykey_path,
         "sessionCount": len(manager.sessions),
-        "activeSessionId": manager.active_session_id,
         "maintenance": getattr(manager, "_maintenance_kind", None),
         "ws": "/ws",
         "transport": {"http": True, "wsEventsOnly": True},
@@ -2078,7 +1907,7 @@ async def status_handler(request):
 
 
 _SETTINGS = Path.home() / ".ga_desktop_settings.json"
-_UI_KEYS = ("lang", "theme", "appearance", "plain", "llmNo", "fontSize")
+_UI_KEYS = ("lang", "theme", "appearance", "plain", "fontSize")
 
 
 def _settings_doc() -> dict:
@@ -2091,21 +1920,12 @@ def _update_settings_doc(mutate) -> dict:
 
 def _desktop_ui() -> dict:
     ui = _settings_doc().get("ui")
-    return dict(ui) if isinstance(ui, dict) else {}
+    return {k: ui[k] for k in _UI_KEYS if k in ui} if isinstance(ui, dict) else {}
 
 
 def _conductor_settings() -> dict:
     conductor = _settings_doc().get("conductor")
     return dict(conductor) if isinstance(conductor, dict) else {}
-
-
-def _global_default_llm_no() -> int:
-    """全局默认模型下标。会话未绑定(sess.llm_no is None)时回退到它。"""
-    no = _desktop_ui().get("llmNo")
-    try:
-        return int(no) if no is not None else 0
-    except (TypeError, ValueError):
-        return 0
 
 
 def _parse_model_no(value: Any) -> Optional[int]:
@@ -2121,27 +1941,18 @@ def _resolve_conductor_model_state(doc: dict, profile_count: int) -> dict:
     """Resolve persisted Conductor config without relying on modulo selection."""
     count = max(0, int(profile_count or 0))
     conductor = doc.get("conductor") if isinstance(doc, dict) else None
-    ui = doc.get("ui") if isinstance(doc, dict) else None
     raw_configured = conductor.get("llmNo") if isinstance(conductor, dict) else None
     configured = _parse_model_no(raw_configured)
-    ui_default = _parse_model_no(ui.get("llmNo")) if isinstance(ui, dict) else None
 
     if count <= 0:
         return {"configured": configured, "effective": None, "fallbackReason": "no_models"}
     if configured is not None and 0 <= configured < count:
         return {"configured": configured, "effective": configured, "fallbackReason": None}
-    if ui_default is not None and 0 <= ui_default < count:
-        reason = "invalid_configured" if raw_configured is not None else "ui_default"
-        return {"configured": configured, "effective": ui_default, "fallbackReason": reason}
     return {"configured": configured, "effective": 0, "fallbackReason": "first_available"}
 
 
 async def get_config_handler(request):
-    profiles = manager.list_model_profiles()
-    active = next((p["id"] for p in profiles if p.get("active")), manager.config.get("llmNo", 0))
     cfg = dict(manager.config)
-    if "llmNo" not in cfg:
-        cfg["llmNo"] = active
     cfg.update(_desktop_ui())
     cfg["conductor"] = _conductor_settings()
     return json_ok({"gaRoot": manager.ga_root, "mykeyPath": manager.mykey_path, "config": cfg})
@@ -2164,7 +1975,7 @@ async def save_config_handler(request):
                 except DesktopSettingsError as error:
                     bridge_print(f"[bridge] save ui prefs failed: {error}")
                     return json_ok({"ok": False, "error": str(error)}, status=500)
-            manager.config.update(cfg)
+            manager.config.update({k: v for k, v in cfg.items() if k != "llmNo"})
     return json_ok({"ok": True, "gaRoot": manager.ga_root, "mykeyPath": manager.mykey_path, "config": manager.config})
 
 
@@ -2231,13 +2042,13 @@ async def mixin_order_handler(request):
 async def list_sessions_handler(request):
     with manager.lock:
         sessions = [manager.snapshot(s, include_messages=False)
-                    for s in manager.sessions.values() if _is_desktop_session_id(s.id)]
-    return json_ok({"sessions": sessions, "activeSessionId": manager.active_session_id})
+                    for s in manager.sessions.values() if s.has_content and _is_desktop_session_id(s.id)]
+    return json_ok({"sessions": sessions})
 
 
 async def new_session_handler(request):
     data = await read_json(request)
-    sess = manager.create_session(cwd=data.get("cwd") or data.get("path"))
+    sess = manager.create_session(cwd=data.get("cwd") or data.get("path"), llm_no=data.get("llmNo"))
     return json_ok({"ok": True, "sessionId": sess.id, "session": manager.snapshot(sess)}, status=201)
 
 
@@ -2297,10 +2108,34 @@ async def cancel_handler(request):
     return json_ok(manager.cancel(sid))
 
 
+async def intervene_handler(request):
+    text = (await read_json(request)).get("text")
+    if not isinstance(text, str) or not text.strip(): raise web.HTTPBadRequest()
+    agent = manager.get_session(request.match_info["sid"]).agent
+    if not agent or not agent.is_running: raise web.HTTPConflict()
+    agent.intervene = f'{agent.intervene}\n\n{text}' if agent.intervene else text
+    return json_ok({"ok": True})
+
+
 async def restore_handler(request):
     sid = request.match_info["sid"]
+    return json_ok(await asyncio.to_thread(manager.restore_context, sid))
+
+
+async def session_suggest_handler(request):
+    from frontends import suggest
+    sid = request.match_info["sid"]
+    cmd = await read_json(request)
     with manager.mutation():
-        return json_ok(manager.restore_context(sid))
+        sess = Session(id=sid) if sid == 'new' else manager.get_session(sid)
+        if sid != 'new' and isinstance(cmd.get('loop'), str): manager.restore_context(sid)
+        agent = sess.agent or sess
+        if cmd.get('init') in ('fast', 'full'): agent.suggest_mode = cmd['init']
+        if 'mode' in cmd or 'loop' in cmd:
+            result = suggest.control(agent, cmd)
+            if 'error' in result: return json_ok(result, status=400)
+    while 'loop' not in cmd and getattr(agent, 'suggestion', '') is None: await asyncio.sleep(.1)
+    return json_ok(suggest.state(agent))
 
 
 async def session_model_handler(request):
@@ -2624,11 +2459,6 @@ async def mykey_save_handler(request):
     return json_ok({"ok": True, "path": str(manager._mykey_file()), "profiles": profiles})
 
 
-def _import_memory_from(source_dir: str, ga_root: str) -> dict:
-    """Compatibility wrapper for the transactional Desktop data import."""
-    return merge_data_files(source_dir, ga_root)
-
-
 async def _run_worker_to_completion(function, *args):
     """A cancelled HTTP task must not release a worker-owned maintenance gate."""
     worker = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -2921,6 +2751,8 @@ async def subscription_portal_handler(request):
 
 def create_app():
     app = web.Application(middlewares=[cors_middleware], client_max_size=500 * 1024 * 1024)
+    from desktop.remote_hub import install as install_remote_hub
+    install_remote_hub(app, manager.ga_root)
     app.router.add_get("/ws", ws_handler)
     app.router.add_get("/status", status_handler)
     app.router.add_get("/config", get_config_handler)
@@ -2943,6 +2775,8 @@ def create_app():
     app.router.add_get("/session/{sid}/plan", plan_handler)
     app.router.add_post("/session/{sid}/cancel", cancel_handler)
     app.router.add_post("/session/{sid}/restore", restore_handler)
+    app.router.add_post("/session/{sid}/intervene", intervene_handler)
+    app.router.add_post("/session/{sid}/suggest", session_suggest_handler)
     app.router.add_post("/session/{sid}/model", session_model_handler)
     app.router.add_post("/path/open", path_open_handler)
     app.router.add_post("/upload", upload_handler)
@@ -2971,18 +2805,6 @@ def create_app():
     app.router.add_post("/services/bridge/exit", bridge_exit_handler)
     if _e2e_control_token() is not None:
         app.router.add_post("/__e2e__/next-turn", e2e_next_turn_handler)
-
-    # Serve static frontend (desktop/static/)
-    static_dir = APP_DIR / "desktop" / "static"
-
-    async def index_handler(request):
-        return web.FileResponse(
-            static_dir / "index.html",
-            headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
-        )
-
-    app.router.add_get("/", index_handler)
-    app.router.add_static("/", static_dir, show_index=False)
 
     async def on_startup(app):
         hub.loop = asyncio.get_running_loop()

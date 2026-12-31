@@ -11,8 +11,10 @@ UI元素检测 - 基于 OmniParser-v2.0 的 icon_detect YOLO 模型 + RapidOCR
   elements = detect(pil_image)                 # 支持PIL.Image
   elements = detect(img, mode='crop')          # crop备选
 返回: [{'bbox':[x1,y1,x2,y2], 'type':'icon'|'text', 'label':str|None, 'confidence':float}]
-模式: match=YOLO+全图OCR IoU匹配(推荐,1.2s,无文字图标label=None可VLM保底) | crop=拼接crop OCR(备选,更精确,2.3s)
-依赖: ultralytics, rapidocr-onnxruntime, pillow, numpy
+模式: match=YOLO+全图OCR IoU匹配(推荐,GPU约1.2s,无文字图标label=None可VLM保底) | crop=拼接crop OCR(备选,更精确)
+依赖: ultralytics, rapidocr-onnxruntime, pillow, numpy；GPU另需兼容的onnxruntime-gpu及CUDA/cuDNN
+OCR: 自动优先 CUDAExecutionProvider(本机3090实测1.1s, CPU约6s)，不可用回退CPU
+权重: temp/weights/icon_detect/model.pt (OmniParser-v2.0 icon_detect, 40MB)
 """
 from pathlib import Path
 from PIL import Image, ImageDraw
@@ -23,10 +25,13 @@ import json, urllib.request, subprocess, sys, time
 
 DEFAULT_MODEL = str(Path(__file__).resolve().parent.parent / 'temp' / 'weights' / 'icon_detect' / 'model.pt')
 
-try:
-    from rapidocr_onnxruntime import RapidOCR
-    _ocr = RapidOCR()
-except ImportError: _ocr = None
+# YOLO daemon 只跑 torch：不能先建 CUDA OCR(onnxruntime-gpu 先载 cuDNN 会令 torch 的 cudnn_cnn64_9.dll 报 WinError 127)
+_ocr = None
+if '--yolo-daemon' not in sys.argv:
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        _ocr = RapidOCR(det_use_cuda=True, rec_use_cuda=True, cls_use_cuda=True)
+    except ImportError: pass
 
 _YOLO = None
 _YOLO_PORT = 31876
@@ -60,7 +65,8 @@ def _yolo(image_path, conf=0.25):
     try:
         data = json.dumps({'path': str(image_path), 'conf': conf}).encode('utf-8')
         req = urllib.request.Request(f'http://127.0.0.1:{_YOLO_PORT}/yolo', data=data, headers={'Content-Type': 'application/json'})
-        return json.loads(urllib.request.urlopen(req, timeout=3).read().decode('utf-8'))['boxes']
+        # 首次请求含 daemon 加载 torch/模型(数秒)；勿短超时回退本地：主进程已载 OCR 的 cuDNN，本地 torch 会 DLL 冲突
+        return json.loads(urllib.request.urlopen(req, timeout=60).read().decode('utf-8'))['boxes']
     except Exception: return _yolo_local(image_path, conf)
 
 def _ocr_full(image_path):

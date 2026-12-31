@@ -1,7 +1,8 @@
-# Rust build artifacts
-src-tauri/target/
-src-tauri/gen/
-
-# Node
-node_modules/
-package-lock.json
+/*
+!/.gitignore
+!/chat-view.js
+!/chat.css
+!/sidebar.js
+!/sidebar.css
+!/SIDEBAR.md
+!/remote_hub.py

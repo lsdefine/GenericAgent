@@ -1,9 +1,12 @@
 // Default desktop chat UI. Native ES module: no JSX, npm or build step.
 // h is React.createElement; slots are live host elements (not HTML strings).
 export function chatLayout(props) {
-  const { h, empty, body, composer } = props;
+  const { h, empty, body, composer, loading, bridgeStatus = 'ready', lang, t } = props;
+  const notice = loading ? (lang === 'en' ? 'Restoring session…' : '正在恢复会话…')
+    : empty && bridgeStatus !== 'ready' && t(bridgeStatus === 'connecting' ? 'bridge.connecting' : 'bridge.offline');
   return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined },
-    body ?? (empty && welcome(props)), composer);
+    notice ? h('div', { className: 'ga-chat-offline', role: 'status' }, notice)
+      : body ?? (empty && welcome(props)), composer);
 }
 
 function welcome({ h, lang, icons, wordmarkLight, wordmarkDark, editorRef }) {
@@ -147,11 +150,11 @@ function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, tur
   return { selector, loopButton, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
 }
 
-export function assistantMessage({ h, isStreaming, parts, actions }) {
+export function assistantMessage({ h, isStreaming, segments, parts, actions }) {
   return h('div', {
     'data-slot': 'aui_assistant-message-root', 'data-role': 'assistant',
     'data-streaming': isStreaming || undefined,
-  }, parts, actions);
+  }, isStreaming && !segments.length ? h('span', { 'data-slot': 'dither-square' }) : parts, actions);
 }
 
 function fmtSize(bytes) {

@@ -659,6 +659,11 @@
   color: var(--semi-color-text-0);
 }
 
+.ga-question { white-space: pre-wrap; overflow-wrap: anywhere; }
+.ga-answers { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
+.ga-answers button { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
+.ga-answers button:disabled { opacity: .6; cursor: default; }
+
 [data-slot="dither-square"] {
   display: block;
   margin-block: 0.25rem;

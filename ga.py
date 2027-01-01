@@ -542,7 +542,7 @@ class GenericAgentHandler(BaseHandler):
                     )
                     return StepOutcome({}, next_prompt=next_prompt)
         #yield "[Info] Final response to user.\n"
-        return StepOutcome(response, next_prompt=None)
+        return StepOutcome(response, next_prompt="\n" if self.parent.intervene else None)
     
     def do_start_long_term_update(self, args, response):
         '''Agent觉得当前任务完成后有重要信息需要记忆时调用此工具。'''

@@ -150,6 +150,19 @@ function useComposerControls({ h, cloneElement, useEffect, bridgeFetch, sid, tur
   return { selector, loopButton, btw, input: cloneElement(input, { placeholder, onKeyDown }) };
 }
 
+export function question({ h, content, candidates, current, draft, sending, send }) {
+  async function answer(text) {
+    if (draft.getState().sending) return;
+    draft.setState({ sending: true });
+    try { await send(text); }
+    finally { draft.setState({ sending: false }); }
+  }
+  return h('div', { className: 'ga-question' }, content,
+    current && candidates?.length > 0 && h('div', { className: 'ga-answers' },
+      candidates.map((text, key) => h('button', { key, type: 'button', disabled: sending,
+        className: 'empty-state-preset-btn', onClick: () => answer(text) }, text))));
+}
+
 export function assistantMessage({ h, isStreaming, segments, parts, actions }) {
   return h('div', {
     'data-slot': 'aui_assistant-message-root', 'data-role': 'assistant',

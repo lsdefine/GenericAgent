@@ -22,7 +22,7 @@ class RemoteDirectory:
         self.port = int(os.getenv('GA_HUB_WEB_PORT') or int(os.getenv('GA_HUB_PORT', '19736')) + 1)
         self.me = os.getenv('GA_P2P_MEMBER', f'{socket.gethostname()}-{self.port}')
         self.scope = hashlib.sha256(f'{self.root.resolve()}:{self.port}:{self.me}'.encode()).hexdigest()[:24]
-        self.names, self.hubs = set(), set()
+        self.peers, self.hubs = {}, set()
         self.rows, self.psig = [], ''
 
     async def get(self, path, **params):
@@ -53,14 +53,12 @@ class RemoteDirectory:
                 self.rows, self.psig = [], ''
         except Exception:
             hubs = set()
-        self.hubs = hubs
-        rows = {}
+        self.hubs, self.peers = hubs, {}
         for row in self.rows:
             name = row['name']; base, sep, hub = name.rpartition('@')
             if sep and base and hub == row.get('hub') and hub in hubs and 'get' in row.get('caps', []) and not (base == 'd.new' or base.startswith('d.new-')):
-                rows[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run', 'caps', 'llm')}
-        self.names = set(rows)
-        return rows
+                self.peers[name] = {k: row.get(k) for k in ('name', 'hub', 'title', 'run', 'caps', 'llm')}
+        return self.peers
 
     async def directory(self, request):
         rows = await self.inventory()
@@ -83,7 +81,7 @@ class RemoteDirectory:
     async def history(self, request):
         q = request.query
         name = q.get('name', '')
-        if not valid_peer_name(name) or name not in self.names:
+        if not valid_peer_name(name) or name not in self.peers:
             raise web.HTTPNotFound()
         def number(key):
             value = q.get(key, '0')
@@ -165,7 +163,7 @@ class RemoteDirectory:
             elif body.get('mode') in ('off', 'fast', 'full'): payload = {'mode':body['mode']}
             else: raise web.HTTPBadRequest()
         elif op != 'abort': raise web.HTTPNotFound()
-        row = (await self.inventory()).get(name)
+        row = (self.peers if op == 'put' and payload.get('text') == '/exit' else await self.inventory()).get(name)
         if row is None: return web.json_response({'error':'offline'}, status=409)
         if ('inject' if op == 'intervene' else op) not in row['caps']: return web.json_response({'error':'unsupported'}, status=403)
         if op == 'llm' and row.get('run'): return web.json_response({'error':'busy'}, status=409)

@@ -133,7 +133,7 @@ function RemoteRow({runtime, en, r, active, open, closed}) {
     h(Dropdown.Item, {type:'danger', onClick:() => { setMenuOpen(false); setTimeout(() => Modal.confirm({
       title:label, okType:'danger',
       content:en ? 'The remote session will exit and any running task will be aborted.' : '远端会话将退出，正在运行的任务会被中止。',
-      onOk:async () => { const x = await hubPost('put',{name:r.name,text:'/exit',ikey:'exit-'+Date.now()}); if (!x.ok) console.warn('Remote close failed:', x.error); closed(); }
+      onOk:() => { hubPost('put',{name:r.name,text:'/exit',ikey:'exit-'+Date.now()}).catch(()=>{}); closed(); }
     }), 0); }}, h(Codicon,{name:'trash',size:'0.875rem'}), h('span',null,label)));
   return h('div',{title:r.name,className:'ga-session-item'+(active?' active':''),onClick:menuOpen?undefined:open},
     h('span',{className:'ga-session-content'},h('span',{className:'ga-status-dot'+(r.run?' working':'')}),h('span',{className:'ga-session-title'},r.title || r.name)),

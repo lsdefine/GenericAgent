@@ -516,6 +516,12 @@ class GenericAgentHandler(BaseHandler):
         tail = content.rstrip()[-50:]
         if 'DSML' in tail or (tail.endswith('>') and not tail.rstrip().endswith('</summary>')):
             return self._retry_or_exit("[ERROR] No tool was called and the response ended with DSML or an XML-like tag. If action is needed, use proper tool calls; otherwise, finish with a plain-language explanation rather than a tag.")
+        # 尾检只覆盖末尾 50 字；正文中部以 <code_run ...> 等标签形态泄漏时仍被当作"无工具调用"而静默空转。
+        # 全文扫描（先剥代码块/行内代码防误报），命中即要求重生成——不解析执行泄漏内容。
+        _scan = re.sub(r'```[\s\S]*?```', ' ', content)
+        _scan = re.sub(r'`[^`\n]*`', ' ', _scan)
+        if re.search(r'<[ \t\r\n]*(?:code_run|code_exec|bash|shell|run)\b[^<>]*>', _scan, re.I):
+            return self._retry_or_exit("[ERROR] Tool call format invalid; no tool was called. Regenerate using proper tool calls.")
         if 'max_tokens !!!]' in content[-100:]:
             return self._retry_or_exit("[ERROR] max_tokens limit reached. Use multi small steps to do it.")
         

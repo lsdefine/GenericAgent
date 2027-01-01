@@ -390,22 +390,16 @@ def _snapshot_current_log(pid=None):
 
 
 def reset_conversation(agent, message='🆕 已开启新对话，当前上下文已清空'):
-    """Abort current work and clear all known frontend-visible conversation state."""
+    """Abort current work, switch the log to a brand-new logid file (旧日志原样留作
+    独立会话 —— /new 后新会话写新文件, /continue 和 /resume 才能按会话认块),
+    and clear all known frontend-visible conversation state."""
     try:
         agent.abort()
     except Exception:
         pass
-    _snapshot_current_log()
-    if hasattr(agent, 'history'):
-        agent.history = []
-    for client in _agent_clients(agent):
-        backend = getattr(client, 'backend', None)
-        if backend is not None and hasattr(backend, 'history'):
-            backend.history = []
-        if hasattr(client, 'last_tools'):
-            client.last_tools = ''
-    if hasattr(agent, 'handler'):
-        agent.handler = None
+    release_current(agent)                # 本进程若持有当前日志的锁, 先释放
+    _retarget_log(agent, _new_log_path())
+    _clear_conversation_state(agent)
     return message
 
 def format_list(sessions, limit=20):

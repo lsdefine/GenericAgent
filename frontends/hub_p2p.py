@@ -97,16 +97,15 @@ poll();</script>''', media_type="text/html")
         group, client = state["group"], union
         if not group:
             return JSONResponse({"error": "not paired"}, status_code=404)
-        if not group.auto:
-            group.enable_auto("hub:")
-            if any(p.startswith("hub:") for p in group.members):
+        query = request.url.query
+        with group.auto_links("hub:"):
+            if not client.connected.is_set() and any(p.startswith("hub:") for p in group.members):
                 try:
                     await asyncio.wait_for(client.connected.wait(), 10)
                 except asyncio.TimeoutError:
                     pass
-        query = request.url.query
-        status, body = await client.request(
-            request.method, f"/api/{path}" + (f"?{query}" if query else ""), await request.body())
+            status, body = await client.request(
+                request.method, f"/api/{path}" + (f"?{query}" if query else ""), await request.body())
         return Response(body, status_code=status, media_type="application/json")
 
     @app.get("/pair/status")

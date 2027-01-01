@@ -263,6 +263,7 @@ if __name__ == '__main__':
         c = d.get('code') if isinstance(d, dict) else None; return JSONResponse(d, STATUS.get(c, 400)) if c else d
     @app.websocket('/ws')
     async def endpoint(ws: WebSocket):
+        global peer_epoch
         if ws.scope['server'][1] != PORT or (ws.headers.get('origin') or '') not in OK_ORIGIN:
             return await ws.close(code=1008)      # the bus lives on PORT alone and never leaves this machine
         await ws.accept(); name = None
@@ -272,6 +273,7 @@ if __name__ == '__main__':
                 if m.get('op') == 'hello':      # fixed -> one stable, addressable name (pet, notifier, scheduler...)
                     name = re.sub(r'[^\w.-]', '_', m['name'] if m.get('fixed') else f"{m.get('name')}-{m.get('pid')}")
                     m['caps'] = m.get('caps', ['get', 'put', 'abort'])   # legacy clients (no caps in hello) = full agent
+                    peer_epoch += 1
                     peers[name], meta[name] = ws, m; print(f'[+] {name} {m["caps"]} ({len(peers)} online)')
                 elif m.get('op') == 'ev': await fan(m, name)
                 f = waits.get(m.get('id')) if m.get('op') == 'r' else None
@@ -279,10 +281,10 @@ if __name__ == '__main__':
         except WebSocketDisconnect: pass
         finally:
             if name and peers.get(name) is ws:      # never evict the successor that replaced us
+                peer_epoch += 1
                 peers.pop(name, None); meta.pop(name, None); print(f'[-] {name} ({len(peers)} online)')
                 await fan({'topic': 'gone'}, name)
-    @app.get('/api/peers')
-    async def api_peers(psig: str = None):   # psig given -> {same:1} while the row set holds (no psig = full list)
+    async def collect_peers():
         now = time.time()
         names = [n for n in peers if 'get' in (meta.get(n, {}).get('caps') or []) and now >= pdead.get(n, 0)]
         rs = await asyncio.gather(*[ask(n, {'op': 'get', 'detail': 0,
@@ -300,8 +302,19 @@ if __name__ == '__main__':
                          'caps': caps, 'run': r.get('run'), 'llm': r.get('llm')})
             if r.get('sig'): pcache[n] = rows[-1]
         for n in [x for x in pcache if x not in peers]: pcache.pop(n, None)
+        return rows, hashlib.md5(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
+
+    directory_lock, directory, fresh_until = asyncio.Lock(), None, 0
+    peer_epoch, cached_epoch = 0, -1
+    @app.get('/api/peers')
+    async def api_peers(psig: str = None):   # psig given -> {same:1} while the row set holds (no psig = full list)
+        global directory, fresh_until, cached_epoch
+        async with directory_lock:  # 多个调用方共享一次探测，psig 各自比较
+            if cached_epoch != peer_epoch or time.monotonic() >= fresh_until:
+                cached_epoch, directory = peer_epoch, await collect_peers()
+                fresh_until = time.monotonic() + 2
+            rows, sg = directory
         if psig is None: return rows
-        sg = hashlib.md5(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]
         return {'same': 1} if psig == sg else {'rows': rows, 'psig': sg}
     @app.get('/api/{name}/messages')
     async def api_messages(name: str, detail: int = 1, sig: str = None, since: int = 0): return out(await ask(name, {'op': 'get', 'detail': detail, 'sig': sig, 'since': since}))

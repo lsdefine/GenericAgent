@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 import zlib
 from collections import deque
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit
@@ -1018,6 +1018,7 @@ class Group:
         self._wanted: set[str] = set()
         self._out: dict[str, asyncio.Task] = {}  # 本端主叫
         self._in: dict[str, asyncio.Task] = {}   # 对方呼入
+        self._users, self._idle = 0, None
         self._links = set()  # 包括已被替换、仍在异步清理的连接
 
     @property
@@ -1027,6 +1028,21 @@ class Group:
     def enable_auto(self, *prefixes):
         self.auto = prefixes
         self._sync(self.members)
+
+    @contextmanager
+    def auto_links(self, prefix, idle=120):
+        """最后一次请求结束后才计时；空闲只撤销自动外呼。"""
+        if self._idle:
+            self._idle.cancel()
+        if not self.auto:
+            self.enable_auto(prefix)
+        self._users += 1
+        try:
+            yield
+        finally:
+            self._users -= 1
+            if not self._users and self.auto:
+                self._idle = asyncio.get_running_loop().call_later(idle, self.enable_auto)
 
     def _spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -1038,6 +1054,9 @@ class Group:
         try:
             await retry_forever(self._lobby)
         finally:
+            if self._idle:
+                self._idle.cancel()
+            self.auto = ()
             for task in self._links:
                 if not task.cancelling():
                     task.cancel()
@@ -1078,10 +1097,10 @@ class Group:
 
     def _sync(self, members):
         self.members = members
-        for tasks in (self._out, self._in):
-            for peer in set(tasks) - members:
-                tasks.pop(peer).cancel()
         wanted = (self._wanted & members) | {p for p in members if p.startswith(self.auto)}
+        for tasks, keep in ((self._out, wanted), (self._in, members)):
+            for peer in set(tasks) - keep:
+                tasks.pop(peer).cancel()
         for peer in wanted - set(self._out):
             self._out[peer] = self._spawn(retry_forever(lambda peer=peer: self._call(peer)))
 
@@ -1125,11 +1144,13 @@ class HubUnion:
         self.connected = asyncio.Event()
         self.lost = {}  # 刚断线的 hub -> 时刻: 宽限期内保留它的会话行, 重连时界面不闪
         self._pending, self._seq = {}, 0
+        self._peers_lock, self._fresh_until = asyncio.Lock(), 0
 
     async def use(self, socket, peer):
         hub = peer.split(":", 1)[-1]
         _claim_receiver(socket, self)
         self.hubs[hub] = socket
+        self._fresh_until = 0
         self.connected.set()
         self.lost.pop(hub, None)
         try:
@@ -1206,9 +1227,13 @@ class HubUnion:
                 self.rows[hub] = (reply["psig"], [
                     {**row, "name": f"{row['name']}@{hub}", "hub": hub} for row in reply["rows"]])
 
-        hubs = sorted(self.live())
-        await asyncio.gather(*map(pull, sorted(self.hubs)), return_exceptions=True)  # 超时/重连中沿用上次的行
-        rows = [row for hub in hubs for row in self.rows.get(hub, ("", []))[1]]
+        async with self._peers_lock:
+            if time.monotonic() >= self._fresh_until:
+                links = self.hubs.copy()
+                await asyncio.gather(*map(pull, links), return_exceptions=True)  # 超时沿用上次的行
+                if links == self.hubs:
+                    self._fresh_until = time.monotonic() + 2
+        rows = [row for hub in sorted(self.live()) for row in self.rows.get(hub, ("", []))[1]]
         if psig is None:
             return 200, json.dumps(rows).encode()
         sig = hashlib.md5(json.dumps(rows, sort_keys=True).encode()).hexdigest()[:12]

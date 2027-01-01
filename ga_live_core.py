@@ -1,4 +1,5 @@
 """Read a growing recording and attach its media to one task (desktop and Android)."""
+from contextlib import nullcontext
 from pathlib import Path
 import re
 import subprocess
@@ -29,20 +30,21 @@ class _Reader:
         self.frame = -1
         self.last_sent = None
 
-    def _run(self, seek, *args, source=None):
+    def _run(self, seek, *args, source=None, limit=None):
         source = source or self.path
         fmt = 'matroska' if source.suffix == '.webm' else 'mpegts'
+        url = f'subfile,,end,{limit},,:file:{source}' if limit else str(source)
         cmd = [ga_media._ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-y', '-copyts',
-               *seek, '-f', fmt, '-i', str(source), *args]
+               *seek, '-f', fmt, '-i', url, *args]
         return subprocess.run(cmd, capture_output=True, check=True, timeout=15,
                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
-    def _audio_from(self, start, filters, *output):
+    def _audio_from(self, start, filters, *output, limit=None):
         # Seek a little early, then trim exactly in sample units. Do not count PTS gaps as sound.
         hz = AUDIO_HZ
         seek = ['-ss', str(start / hz - 2)] if start > 2 * hz else []
         return self._run(seek, '-map', '0:a:0', '-af',
-                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output, source=self.audio_path)
+                         f'aresample={hz},asettb=1/{hz},atrim=start_pts={start},{filters}', *output, source=self.audio_path, limit=limit)
 
     def _levels(self, start):
         # Metadata only. Recheck the last (possibly partial) 100 ms window next poll.
@@ -54,9 +56,9 @@ class _Reader:
         for pts, level in re.findall(rb'pts:\s*(\d+)[^\n]*\nlavfi.astats.Overall.RMS_level=(\S+)', result.stdout):
             yield int(pts), float(level) > -42
 
-    def _audio(self):
+    def _audio(self, limit=None):
         hz = AUDIO_HZ
-        result = self._audio_from(self.cursor, 'ashowinfo', '-f', 'flac', 'pipe:1')
+        result = self._audio_from(self.cursor, 'ashowinfo', '-f', 'flac', 'pipe:1', limit=limit)
         times = re.findall(rb'pts:(\d+) .*?nb_samples:(\d+)', result.stderr)
         if not times: return []
         first = end = int(times[0][0])
@@ -72,7 +74,7 @@ class _Reader:
         self.cursor = end
         return [_text(f'audio {first/hz:.3f}–{end/hz:.3f}s{note}'), ref]
 
-    def _video(self, *, probe=False):
+    def _video(self, limit=None, *, probe=False):
         # Overwrite one temporary image, not the recording. Preserve the native video PTS.
         with tempfile.TemporaryDirectory() as tmp:
             image = Path(tmp) / 'last.jpg'
@@ -80,7 +82,7 @@ class _Reader:
             seek = ['-ss', str(max(0, self.frame) / 1e6)] if self.path.suffix == '.webm' else ['-sseof', '-2']
             result = self._run(seek, '-map', '0:v:0', '-vf',
                                'settb=AVTB,showinfo=checksum=0',
-                               '-fps_mode', 'passthrough', '-q:v', '3', '-update', '1', str(image))
+                               '-fps_mode', 'passthrough', '-q:v', '3', '-update', '1', str(image), limit=limit)
             times = re.findall(rb'\bpts:\s*(\d+)\s+pts_time:', result.stderr)
             if not times or int(times[-1]) <= self.frame: return False if probe else []
             pts = int(times[-1])
@@ -124,17 +126,19 @@ class _Reader:
             except subprocess.TimeoutExpired: pass
 
     def read(self, audio=True):
+        # Freeze each input once, before either decoder starts. Writers keep appending.
+        ends = {p: p.stat().st_size if p.exists() else 0 for p in {self.path, self.audio_path}}
         blocks = []
         for path, extract, label in ((self.audio_path if audio else None, self._audio, 'audio'),
                                      (self.path, self._video, self.source)):
             try:
-                if path and _ready(path): blocks.extend(extract())
+                if path and ends[path]: blocks.extend(extract(ends[path]))
             except (OSError, subprocess.SubprocessError) as exc:
                 blocks.append(_text(f'{label} unavailable: {type(exc).__name__}'))
         return blocks
 
 
-def bind(handler, proc, path, video, audio, demo=False, *, mic=None, panel=None, mic_path=None):
+def bind(handler, proc, path, video, audio, demo=False, *, mic=None, panel=None, mic_path=None, read_lock=nullcontext()):
     hooks = vars(handler.parent).setdefault('_turn_end_hooks', {})
     key = ('ga_live', id(handler))
     reader = _Reader(path, video, mic_path)
@@ -192,7 +196,8 @@ def bind(handler, proc, path, video, audio, demo=False, *, mic=None, panel=None,
         if not ended and idle not in handler._done_hooks:
             handler._done_hooks.append(idle)
         try:
-            handler._media.extend(reader.read(audio != 'none'))
+            with read_lock:  # Android may atomically swap in an indexed WebM on stop.
+                handler._media.extend(reader.read(audio != 'none'))
             if ended:
                 msg = 'ended' if _ready(path) else f'failed; check {path.parent}'
                 if mic and mic.returncode:

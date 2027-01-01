@@ -28,6 +28,13 @@ ui = [
     "prompt_toolkit>=3.0,<4",
     "rich>=13.0",
     "pillow>=9.0",
+    # Linux gap: pywebview ships no engine and declares QtPy only for openbsd6,
+    # so on Linux the Qt backend is skipped while GTK needs system gi/PyGObject —
+    # `ga launch` then dies with WebViewException. The Qt path needs BOTH the qtpy
+    # bridge and a Qt binding whose wheel carries QtWebEngine. macOS/Windows use
+    # Cocoa / EdgeChromium instead and must not pull this in.
+    "qtpy>=2.4; sys_platform == 'linux'",
+    "PySide6>=6.6; sys_platform == 'linux'",
 ]
 all-frontends = [
     "python-telegram-bot>=20.0",

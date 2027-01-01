@@ -19,7 +19,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agentmain import GeneraticAgent
 from chatapp_common import (AgentChatMixin, FILE_HINT, build_done_text, clean_reply,
                             ensure_single_instance, extract_files, public_access,
-                            redirect_log, require_runtime, split_text, strip_files)
+                            redirect_log, require_runtime, split_text, strip_files,
+                            strip_transcript)
 from llmcore import mykeys
 
 try:
@@ -139,7 +140,7 @@ class WeComApp(AgentChatMixin):
         files = extract_files(raw_text)
         if not files:
             return await self.send_text(chat_id, build_done_text(raw_text))
-        clean = clean_reply(strip_files(raw_text))
+        clean = strip_transcript(raw_text)
         if clean and clean != "...":
             await self.send_text(chat_id, clean)
         for fp in files:

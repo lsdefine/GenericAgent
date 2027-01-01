@@ -4,7 +4,7 @@ import os, json, re
 import llmcore
 
 class ClaudeSession(llmcore.BaseSession):
-    def raw_ask(self, messages):
+    def raw_ask(self, messages, stats=None):
         messages = llmcore._fix_messages(messages)
         if self.max_tokens is None: self.max_tokens = 8192
         headers = {"x-api-key": self.api_key, "Content-Type": "application/json", "anthropic-version": "2023-06-01", "anthropic-beta": "prompt-caching-2024-07-31"}
@@ -13,17 +13,15 @@ class ClaudeSession(llmcore.BaseSession):
         self._apply_claude_thinking(payload)
         if self.system: payload["system"] = [{"type": "text", "text": self.system, "cache_control": {"type": "persistent"}}]
         url = llmcore.auto_make_url(self.api_base, "messages")
-        parse_fn = (lambda r: llmcore._parse_claude_sse(r.iter_lines())) if self.stream else (lambda r: llmcore._parse_claude_json(r.json()))
-        return (yield from llmcore._stream_with_retry(self, url, headers, payload, parse_fn))
+        parse = llmcore._parse_claude_sse if self.stream else llmcore._parse_claude_json
+        return (yield from llmcore._stream_with_retry(self, url, headers, payload, parse, stats))
     def make_messages(self, raw_list):
         msgs = llmcore._drop_unsigned_thinking([{"role": m['role'], "content": list(m['content'])} for m in raw_list])
-        user_idxs = [i for i, m in enumerate(msgs) if m['role'] == 'user']
-        for idx in user_idxs[-2:]:
-            msgs[idx]["content"][-1] = dict(msgs[idx]["content"][-1], cache_control={"type": "ephemeral"})
+        llmcore._stamp_cache_markers(msgs, self)
         return msgs
 
 class LLMSession(llmcore.BaseSession):
-    def raw_ask(self, messages): return (yield from llmcore._openai_stream(self, messages))
+    def raw_ask(self, messages, stats=None): return (yield from llmcore._openai_stream(self, messages, stats=stats))
     def make_messages(self, raw_list): return llmcore._msgs_claude2oai(llmcore._fix_messages(raw_list))
 
 class ToolClient:
@@ -46,7 +44,7 @@ class ToolClient:
                 if extra not in f.get('description', ''): f['description'] = f.get('description', '') + extra
                 break
         full_prompt = self._build_protocol_prompt(messages, tools)
-        print("Full prompt length:", len(full_prompt), 'chars')
+        llmcore.safeprint("Full prompt length:", len(full_prompt), 'chars')
         gen = self.backend.ask(full_prompt)
         llmcore._write_llm_log('Prompt', full_prompt, self.log_path)
         raw_text = ''
@@ -134,7 +132,7 @@ Follow these steps to think and act:
                 except: pass
             if not tool_calls:
                 for e in errors:
-                    print(f"[Warn] {e}"); tool_calls.append(llmcore.MockToolCall('bad_json', {'msg': e}))
+                    llmcore.safeprint(f"[Warn] {e}"); tool_calls.append(llmcore.MockToolCall('bad_json', {'msg': e}))
         return llmcore.MockResponse(thinking, remaining_text.strip(), tool_calls, text)
 
 # 尾挂名: 回挂llmcore(谁后初始化完谁挂)

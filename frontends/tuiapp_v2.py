@@ -1204,41 +1204,6 @@ def _md_run_has_box_drawing(lines: list[str]) -> bool:
     return any(_md_line_has_box_drawing(line) for line in lines)
 
 
-def _build_passthrough_source(narrow_plain: str):
-    """Fallback aligner: treat narrow render as the copy source verbatim.
-
-    Used when the wide/narrow line-by-line correspondence assumed by
-    `_align_md_renders` breaks down — most notably for Rich tables, where
-    the wide render keeps each logical row on one line with `│` separators
-    while the narrow render lays cells vertically. In that case we can't
-    map (y, x) selection coordinates back to the wide source, so we just
-    copy whatever is visually on screen and accept the cosmetic cost of
-    leaving the table's `─`/`│` box characters in the clipboard output.
-
-    Returns the same 4-tuple shape as `_align_md_renders`:
-        (source, line_starts, line_indents, line_lengths)
-    """
-    lines = narrow_plain.split("\n")
-    line_starts = [0] * len(lines)
-    line_indents = [0] * len(lines)
-    line_lengths = [0] * len(lines)
-    parts = []
-    pos = 0
-    for i, raw in enumerate(lines):
-        # Strip the `▌` user-message side bar the same way the aligner does,
-        # so selections inside user echoes still copy clean text.
-        body, deco = _strip_quote_deco(raw)
-        line_starts[i] = pos
-        line_indents[i] = deco
-        line_lengths[i] = len(body)
-        parts.append(body)
-        pos += len(body)
-        if i != len(lines) - 1:
-            parts.append("\n")
-            pos += 1
-    return "".join(parts), line_starts, line_indents, line_lengths
-
-
 def _align_md_renders(narrow_raw: str, wide_raw: str):
     """Walk narrow + wide line-by-line; return (source, line_starts, line_indents, line_lengths)."""
     narrow = [l.rstrip() for l in narrow_raw.split("\n")]
@@ -1412,7 +1377,7 @@ def _align_md_renders(narrow_raw: str, wide_raw: str):
 #   提交期：不处理，@路径 作为普通文本发给 agent，由其自行决定是否 file_read。
 #   纯逻辑（索引/模糊/token）抽到 frontends/at_complete.py，与 tui_v3 共用；
 #   自动预读那一版见 temp/plan_v2_at_mention/autoread_version.py。
-from at_complete import get_index, fuzzy_rank, find_at_token, format_pick, candidates_for, absolutize_mentions
+from at_complete import get_index, find_at_token, format_pick, candidates_for, absolutize_mentions
 
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -6716,7 +6681,7 @@ class GenericAgentTUI(App[None]):
         except Exception:
             pass
         try:
-            dq = sess.agent.put_task(text, source="user")
+            dq = sess.agent.put_task(text, source="user", **({"images": image_paths} if image_paths else {}))
         except Exception as e:
             sess.status = "error"
             self._update_assistant(sess.agent_id, f"[ERROR] put_task: {e}", task_id=tid, refresh_chrome=True)

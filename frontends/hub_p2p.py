@@ -1,5 +1,7 @@
 """Optional P2P phone pairing plug-in for hub.py."""
 import asyncio
+import re
+import tempfile
 import os
 import socket
 from contextlib import asynccontextmanager
@@ -8,7 +10,7 @@ from pathlib import Path
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from p2p_ws_client import (
-    Group, HTTPExporter, HubUnion, connect_saved, create_code, load_room,
+    Group, HTTPExporter, HubUnion, connect_code, connect_saved, create_code, load_room,
     retry_forever, save_room,
 )
 
@@ -119,6 +121,51 @@ document.querySelector('#state').textContent=s.status+(s.error?' : '+s.error:'')
 if(s.status!=='connected')setTimeout(poll,1000)}catch(e){document.querySelector('#state').textContent=e}}
 poll();</script>''', media_type="text/html")
 
+    pairing = asyncio.Lock()
+
+    async def stop_group():
+        group = state["group"]
+        links = [*group._out.values(), *group._in.values()] if group else []
+        tasks = [t for t in [state["task"], state["legacy"],
+                             *state.get("group_tasks", [])] if t is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        for task in links:
+            if not task.done() and not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*links, return_exceptions=True)
+        state.update(task=None, legacy=None, group=None, group_tasks=[], invite=None,
+                     status="idle", error=None)
+
+    @app.post("/p2p/api/pair")
+    async def claim(request: Request):
+        try:
+            body = await request.json()
+        except ValueError:
+            body = None
+        code = body.get("code") if isinstance(body, dict) else None
+        if not isinstance(code, str) or not re.fullmatch(r"[0-9]{9}", code):
+            return JSONResponse({"error": "invalid_code"}, status_code=400)
+        if pairing.locked():
+            return JSONResponse({"error": "busy"}, status_code=409)
+        async with pairing:
+            # connect_code writes before the handshake. Stage in isolation; never
+            # replace a good pairing on a bad code or a failed connection.
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp) / "room.json"
+                try:
+                    ws = await asyncio.wait_for(connect_code(signal, code, rooms_file=stage,
+                                                direct_timeout=10, peer_timeout=15), timeout=50)
+                    await ws.close()
+                except (ConnectionError, OSError, TimeoutError, ValueError):
+                    return JSONResponse({"error": "pair_failed"}, status_code=422)
+                record = load_room(path=stage)
+                save_room(record["signal_url"], record["room"], name=name, path=rooms)
+                await stop_group()
+                start_group()
+                return {"ok": True}
+
     @app.api_route("/p2p/api/{path:path}", methods=["GET", "POST"])
     async def p2p_api(request: Request, path: str):
         """组内其他 hub 的并集 API(会话名 name@hub)，用法同 /api/。首次调用才连接。"""
@@ -161,19 +208,8 @@ poll();</script>''', media_type="text/html")
                 start_group()
             yield
         finally:
-            group = state["group"]
-            links = [*group._out.values(), *group._in.values()] if group else []
-            tasks = [t for t in [state["task"], state["legacy"],
-                                 *state.get("group_tasks", [])] if t is not None]
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            for task in links:
-                if not task.done() and not task.cancelling():
-                    task.cancel()
-            await asyncio.gather(*links, return_exceptions=True)
-            state.update(task=None, legacy=None, group=None, group_tasks=[],
-                         invite=None, started=False, status="idle", error=None)
+            await stop_group()
+            state["started"] = False
 
     state["lifespan"] = lifespan
     return state

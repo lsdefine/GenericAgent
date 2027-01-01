@@ -37,7 +37,7 @@ def exhaust(g):
 
 def get_pretty_json(data):
     if isinstance(data, dict) and "script" in data:
-        data = data.copy(); data["script"] = data["script"].replace("; ", ";\n  ")
+        data = data.copy(); data["script"] = str(data["script"]).replace("; ", ";\n  ")
     return json.dumps(data, indent=2, ensure_ascii=False).replace('\\n', '\n')
 
 def agent_runner_loop(client, system_prompt, user_input, handler, tools_schema, 

@@ -1352,7 +1352,9 @@ class HubUnion:
         elif body:
             with suppress(ValueError, AttributeError):
                 hub = json.loads(body).get("hub")
-        hub = hub if hub in self.hubs or hub in self.lost else min(self.hubs, default=None)
+        # A qualified session belongs to exactly one machine, even after its disconnect grace expires.
+        if hub is None:
+            hub = min(self.hubs, default=None)
         if hub not in self.hubs:  # 指名的 hub 正在重连: 回 503, 不改投别台
             return 503, b'{"error":"no hub online","code":503}'
         status, data = await self._one(hub, method, target, body)

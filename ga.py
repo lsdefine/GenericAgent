@@ -8,6 +8,8 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from agent_loop import BaseHandler, StepOutcome, json_default
 script_dir = os.path.dirname(os.path.abspath(__file__))
+L1_FILE, L1_GROWTH, L1_LIMIT = 'global_mem_insight.txt', 20, 5000
+L1_WARN = '[!] L1: index only. Prefer merging or cutting. Add as little as possible. Use file_patch only.'
 
 def safe_print(*args, **kwargs):
     try: print(*args, **kwargs)
@@ -65,7 +67,7 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
         t = threading.Thread(target=stream_reader, args=(process, full_stdout), daemon=True)
         t.start()
 
-        while t.is_alive():
+        while t.is_alive() or process.poll() is None:
             istimeout = time.time() - start_t > timeout
             if istimeout or stop_signal:
                 process.kill()
@@ -73,10 +75,16 @@ def code_run(code, code_type="python", timeout=60, cwd=None, code_cwd=None, stop
                 if istimeout: full_stdout.append("\n[Timeout Error] 超时强制终止")
                 else: full_stdout.append("\n[Stopped] 用户强制终止")
                 break
-            time.sleep(1)
+            wait_s = min(1, max(0.05, timeout - (time.time() - start_t)))
+            if t.is_alive():
+                t.join(timeout=wait_s)
+            else:
+                try: process.wait(timeout=wait_s)
+                except subprocess.TimeoutExpired: pass
 
         t.join(timeout=1)
-        exit_code = process.poll()
+        try: exit_code = process.wait(timeout=1) if process.poll() is None else process.returncode
+        except subprocess.TimeoutExpired: exit_code = process.poll()
 
         stdout_str = "".join(full_stdout)
         status = "success" if exit_code == 0 else "error"
@@ -140,11 +148,13 @@ def web_scan(tabs_only=False, switch_tab_id=None, text_only=False, maxlen=35000)
             }
         }
         if not tabs_only: 
-            importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only)
+            importlib.reload(simphtml); result["content"] = simphtml.get_html(driver, cutlist=True, maxchars=maxlen, text_only=text_only, info=result)
             if text_only: result['content'] = smart_format(result['content'], max_str_len=maxlen//3, omit_str='\n\n[omitted long content]\n\n')
         return result
     except Exception as e:
-        return {"status": "error", "msg": format_error(e)}
+        error = {"status": "error", "msg": format_error(e)}
+        if getattr(e, 'extra_info', None): error['extra_info'] = e.extra_info
+        return error
     
 def format_error(e):
     exc_type, exc_value, exc_traceback = sys.exc_info()
@@ -214,9 +224,14 @@ def file_patch(path: str, old_content: str, new_content: str):
         count = full_text.count(old_content)
         if count == 0: return {"status": "error", "msg": "old_content is not found. Suggestion: use file_read to check current file content, make more small patches. Don't huge overwrite (even with code)"}
         if count > 1: return {"status": "error", "msg": f"find {count} matches, unable to determine unique position. Provide a longer, more specific old_content to ensure uniqueness. Suggestion: include context lines to enhance features, or modify in smaller segments."}
+        is_l1 = L1_FILE in path.lower()
+        if is_l1:
+            delta = len(new_content) - len(old_content)
+            if delta > L1_GROWTH or (delta > 0 and len(full_text) + delta > L1_LIMIT):
+                return {"status": "error", "msg": L1_WARN}
         updated_text = full_text.replace(old_content, new_content)
         with open(path, 'w', encoding='utf-8', newline=_file_newline(path)) as f: f.write(updated_text)
-        return {"status": "success", "msg": "file patched successfully"}
+        return {"status": "success", "msg": "file patched successfully" + (" " + L1_WARN if is_l1 else "")}
     except Exception as e: return {"status": "error", "msg": str(e)}
 
 _read_dirs = set()
@@ -285,6 +300,7 @@ class GenericAgentHandler(BaseHandler):
         self.cwd = cwd;  self.current_turn = 0
         self.history_info = last_history if last_history else []
         self.code_stop_signal = []
+        self._media = []
         self._done_hooks = []
         self.print = safe_print
 
@@ -326,6 +342,7 @@ class GenericAgentHandler(BaseHandler):
             finally: os.chdir(old_cwd)
         else: result = yield from code_run(code, code_type, timeout, cwd, code_cwd=code_cwd, stop_signal=self.code_stop_signal, maxlen=maxlen, myprint=self.print)
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
+        if L1_FILE in code.lower(): next_prompt += "\n" + L1_WARN
         return StepOutcome(result, next_prompt=next_prompt)
     
     def do_ask_user(self, args, response):
@@ -399,8 +416,8 @@ class GenericAgentHandler(BaseHandler):
         mode = args.get("mode", "overwrite")  # overwrite/append/prepend
         action_str = {"prepend": "Prepending to", "append": "Appending to"}.get(mode, "Overwriting")
         yield f"[Action] {action_str} file: {os.path.basename(path)}\n"
-        if 'global_mem_insight.txt' in path:
-            return StepOutcome({"status": "error", "msg": "L1 must be patched carefully, no whole write! See template in assets/, the patch should be **short**, **literal** index, **general** enough to reuse next time in different context!"}, next_prompt="\n")
+        if L1_FILE in path.lower():
+            return StepOutcome({"status": "error", "msg": L1_WARN}, next_prompt="\n")
 
         def extract_robust_content(text):
             tags = re.findall(r"<file_content[^>]*>(.*?)</file_content>", text, re.DOTALL)
@@ -432,6 +449,22 @@ class GenericAgentHandler(BaseHandler):
         '''读取文件内容。从第start行开始读取。如有keyword则返回第一个keyword(忽略大小写)周边内容'''
         path = self._get_abs_path(args.get("path", ""))
         yield f"\n[Action] Reading file: {path}\n"
+        audio = path.lower().endswith(('.wav', '.mp3', '.m4a', '.flac', '.aac', '.ogg', '.opus', '.webm'))
+        if audio or path.lower().endswith(('.png', '.jpg', '.jpeg', '.webp', '.gif')):
+            from llmcore import NativeToolClient, media_block
+            kind = 'audio' if audio else 'image'
+            client = self.parent.llmclient
+            if not isinstance(client, NativeToolClient): result = f'[{kind.title()} unavailable: legacy client]'
+            elif kind == 'audio' and not client.backend.accepts_audio:
+                result = '[Audio skipped: unsupported model]'
+            else:
+                block = media_block(path, kind)
+                if block['type'] == 'text': result = block['text']
+                else:
+                    self._media.append(block)
+                    info = f"{block['duration']:.2f}s" if kind == 'audio' else f"{block['width']}x{block['height']}"
+                    result = f"[{kind.title()} {len(self._media)}: {info}]"
+            return StepOutcome(result, next_prompt=self._get_anchor_prompt(skip=args.get('_index', 0) > 0))
         start = _arg(args, "start", 1, int)
         count = _arg(args, "count", 200, int)
         keyword = args.get("keyword")
@@ -444,7 +477,8 @@ class GenericAgentHandler(BaseHandler):
         result = smart_format(result, max_str_len=maxlen, omit_str='\n\n[omitted long content]\n\n')
         next_prompt = self._get_anchor_prompt(skip=args.get('_index', 0) > 0)
         log_memory_access(path)
-        if 'memory' in path or 'sop' in path: 
+        if L1_FILE in path.lower(): next_prompt += "\n" + L1_WARN
+        elif 'memory' in path or 'sop' in path:
             next_prompt += "\n[SYSTEM TIPS] 正在读取记忆或SOP文件，若决定按sop执行请提取sop中的关键点（特别是靠后的）update working memory."
         return StepOutcome(result, next_prompt=next_prompt)
     
@@ -480,7 +514,7 @@ class GenericAgentHandler(BaseHandler):
         if '[!!! 流异常中断' in content[-100:] or '!!!Error:' in content[50:][-100:] or (content.endswith('</summary>') and len(content) < 100):
             return self._retry_or_exit("[ERROR] Incomplete response. Regenerate and tooluse.")
         tail = content.rstrip()[-50:]
-        if 'DSML' in tail or tail.endswith('>'):
+        if 'DSML' in tail or (tail.endswith('>') and not tail.rstrip().endswith('</summary>')):
             return self._retry_or_exit("[ERROR] No tool was called and the response ended with DSML or an XML-like tag. If action is needed, use proper tool calls; otherwise, finish with a plain-language explanation rather than a tag.")
         if 'max_tokens !!!]' in content[-100:]:
             return self._retry_or_exit("[ERROR] max_tokens limit reached. Use multi small steps to do it.")
@@ -508,7 +542,7 @@ class GenericAgentHandler(BaseHandler):
                     )
                     return StepOutcome({}, next_prompt=next_prompt)
         #yield "[Info] Final response to user.\n"
-        return StepOutcome(response, next_prompt=None)
+        return StepOutcome(response, next_prompt="\n" if self.parent.intervene else None)
     
     def do_start_long_term_update(self, args, response):
         '''Agent觉得当前任务完成后有重要信息需要记忆时调用此工具。'''
@@ -521,7 +555,7 @@ class GenericAgentHandler(BaseHandler):
         path = os.path.join(script_dir, 'memory', 'memory_management_sop.md')
         if os.path.exists(path): result = 'This is L0:\n' + file_read(path, show_linenos=False)
         else: result = "Memory Management SOP not found. Do not update memory."
-        if (l1 := load_L1()) and len(l1) > 6000: result += 'L1 (insight or index) is too large, follow L0 and cleanup sop to fix it!'
+        if len(load_L1()) > L1_LIMIT: result += ' L1 too long. Follow L0 to condense it.'
         if self.current_turn < 10: result, prompt = 'start_long_term_update is only used after completing a long turn task!', '\n'
         return StepOutcome(result, next_prompt=prompt)
 
@@ -533,7 +567,7 @@ class GenericAgentHandler(BaseHandler):
                 if FALLBACK in last: parts.append(f'[Agent]（{cnt} turns）')
                 else: parts.append(f'{last}（{cnt} turns）')
         for line in lines:
-            if line.startswith('[USER]'):
+            if line.startswith(('[USER]', '[AUTO]')):
                 flush(); parts.append(line); cnt = 0; last = ''
             else: cnt += 1; last = line
         flush()
@@ -575,6 +609,9 @@ class GenericAgentHandler(BaseHandler):
         if injprompt: next_prompt += f"\n\n[MASTER] {injprompt}\n"
         self.parent.intervene = self.parent.extrakeyinfo = None
         for hook in list(getattr(self.parent, '_turn_end_hooks', {}).values()): hook(locals())  # current readonly
+        if self._media:
+            media, self._media = self._media, []
+            return [{'type': 'text', 'text': next_prompt}, *media]
         return next_prompt
 
 def load_L1():
@@ -587,7 +624,7 @@ def get_global_memory():
     prompt = "\n"
     try:
         suffix = '_en' if os.environ.get('GA_LANG', '') == 'en' else ''
-        insight = load_L1()
+        insight = load_L1()[:L1_LIMIT]
         with open(os.path.join(script_dir, f'assets/insight_fixed_structure{suffix}.txt'), 'r', encoding='utf-8') as f: structure = f.read()
         prompt += f'cwd = {os.path.join(script_dir, "temp")} (./)\n'
         prompt += f"\n[Memory] (../memory)\n"

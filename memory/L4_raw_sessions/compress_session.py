@@ -92,18 +92,11 @@ def _compress_raw(text):
 _RE_HISTORY = re.compile(r'<history>(.*?)</history>', re.S)
 
 def _parse_history_block(raw):
-    """Parse <history> block into ['[USER]...', '[Agent]...'] lines."""
-    lines = [l.strip() for l in raw.split('\n') if l.strip()]
-    parsed = [l for l in lines if l.startswith('[USER]') or l.startswith('[Agent]')]
-    if len(parsed) >= 2:
-        return parsed
-    # JSON format: literal \\n separators
-    joined = raw.strip()
-    if '\\n[USER]' in joined or '\\n[Agent]' in joined:
-        parts = joined.replace('\\n', '\n').split('\n')
-        parsed = [p.strip() for p in parts if p.strip() and (p.strip().startswith('[USER]') or p.strip().startswith('[Agent]'))]
-        if parsed: return parsed
-    return parsed or []
+    """Accept both real and JSON-escaped line breaks before history entries."""
+    tags = ('[USER]', '[AUTO]', '[Agent]')
+    def entries(text): return [s.strip() for s in text.split('\n') if s.lstrip().startswith(tags)]
+    parsed = entries(raw)
+    return parsed if len(parsed) >= 2 or '\\n' not in raw else entries(raw.replace('\\n', '\n'))
 
 def _merge_history_blocks(all_blocks):
     """Merge sliding-window history blocks into one deduplicated list."""

@@ -1,10 +1,11 @@
 """GA Hub: `import hub` -> client (silent if no server); `python hub.py` -> WS server.
     hub.connect(agent, 'stapp')     # or override any hook: connect(a, n, put_task=, get_outputs=, abort=, llm=)
-    default put -> 'busy' if agent.is_running, else parks plain text in agent._hub_inbox for the UI
+    default put -> /exit stops GA; otherwise queue the task when idle
 HTTP (errors = {'error','code'} + status: offline/gone 404, busy 409, timeout 504, nosupport 501, badop 400):
     GET peers -> [{name,title,n_msgs,sig}] | {name}/messages?detail=1&sig= -> {title,tasks:[{i,input,steps:
     [{j,title,n}]}],sig} or {same:1,sig} | {name}/seg/{i}/{j}?off=N -> {content,off,n} (step bodies, tailable)
     POST {name}/put {"text":..} -> {ok:1} | {name}/abort -> {ok:1}
+    POST {name}/suggest {"mode":"fast"} or {"loop":"goal"} ("" current, null stop)
     GET {name}/llms -> {cur,items:[name]} | POST {name}/llm {"no":N} -> {ok:1,cur} (switch LLM channel, busy 409)
 """
 import os, re, sys, json, time, asyncio, threading, random, hmac, hashlib
@@ -43,6 +44,7 @@ class HubClient:
                 async with websockets.connect(URL, open_timeout=3, max_size=None) as ws:
                     self._ws, self._lp = ws, asyncio.get_running_loop()
                     caps = [k for k, v in (('get', self.get_outputs), ('put', self.put_task), ('abort', self.abort), ('llm', self.llm), ('inject', self.inject)) if v]
+                    if 'suggest' in self.extra_ops: caps.append('suggest')
                     await ws.send(json.dumps({'op': 'hello', 'name': self.name, 'pid': os.getpid(),
                                               'fixed': self.fixed, 'caps': caps, 'sub': self.sub}))
                     async for raw in ws: await self._on_cmd(ws, json.loads(raw))
@@ -63,7 +65,7 @@ class HubClient:
         fp = (len(s), s[:24] + s[-24:])    # memoised on length+edges: guards index reuse after /clear
         if e and e[0] == fp: return e[1]
         body = NOISE.sub('', s)            # title = <summary> if present, else first meaningful line
-        m = re.search(r'<summary>\s*(.*?)\s*</summary>', body, re.DOTALL)
+        m = re.search(r'<summary>(.*?)(?:</summary\b|\n🛠️? Tool: )', body, re.I | re.S)
         t = (m.group(1) if m else body.strip()).strip().split('\n')[0]; t = t[:50] + '...' if len(t) > 50 else t or f'step {j + 1}'
         self._tc[(i, j)] = (fp, t); return t
     def _build(self, c):
@@ -108,12 +110,10 @@ class HubClient:
             elif not c.get('on') and self._wt: self._wt.cancel(); self._wt = None
             data = {'ok': 1, 'run': run}
         elif op in self.extra_ops: data = await asyncio.to_thread(self.extra_ops[op], c)
-        after_reply = data if callable(data) else None  # deferred host action, e.g. exit after acknowledgement
-        await ws.send(json.dumps({'op': 'r', 'id': c.get('id'), 'name': self.name, 'data': {'ok': 1} if after_reply else data}, default=str))
-        if after_reply: await asyncio.to_thread(after_reply)
+        if 'id' in c: await ws.send(json.dumps({'op': 'r', 'id': c['id'], 'name': self.name, 'data': data}, default=str))
 
 _ROUTES = {'put': ('POST', 'put'), 'abort': ('POST', 'abort'), 'intervene': ('POST', 'intervene'), 'keyinfo': ('POST', 'keyinfo'),
-           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
+           'llm': ('POST', 'llm'), 'llms': ('GET', 'llms'), 'suggest': ('POST', 'suggest'), 'messages': ('GET', 'messages'), 'watch': ('POST', 'watch'),
            'host': ('POST', 'host'), 'unhost': ('DELETE', 'host')}
 def call(name=None, op='peers', timeout=20, **kw):
     """Drive any registered GA over HTTP (token from temp/.hub_token), e.g. from another GA:
@@ -148,14 +148,20 @@ def serve():
 
 def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=None, llm=None, inject=None, on_ev=None, sub=(), fixed=False, extra_ops=None):
     """One line to wire a GA host: `hub.connect(agent, 'stapp')`; any hook can still be overridden.
-    Default put refuses while the agent is busy (a remote must not cut in line), else it parks
-    plain text in agent._hub_inbox; the UI feeds it through its own input entrance when idle,
-    so remote tasks behave exactly like typed ones (bubble/stream/stop). Requires a live UI tab.
+    /exit goes straight to GA; put_task only handles ordinary prompts.
     Never raises: a broken hub must not break its host."""
     def _put(text):
+        if text == '/exit':
+            agent.abort()
+            return agent.task_queue.put('exit')
         if not isinstance(text, str): return {'error': 'text must be a string', 'code': 'badop'}
         if getattr(agent, 'is_running', False): return {'error': f'peer {name} is busy', 'code': 'busy'}
-        agent._hub_inbox.append(text)   # no put_task here: the UI's unified entrance sends it
+        if put_task: return put_task(text)
+        agent.put_task(text, source='hub', with_queue=False)
+    def _suggest(cmd=None):
+        try: from frontends import suggest
+        except ImportError: return {'error': 'Suggest unavailable', 'code': 'nosupport'} if cmd else {}
+        return suggest.control(agent, cmd) if cmd else suggest.state(agent)
     def _llm(no=None):                  # no=None -> list; no=N -> switch channel (same as the stapp sidebar)
         if no is None: return {'cur': agent.llm_no, 'items': [n for _, n, _ in agent.list_llms()]}
         if getattr(agent, 'is_running', False): return {'error': f'peer {name} is busy', 'code': 'busy'}
@@ -170,15 +176,15 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
     try:
         try: serve()                                   # best effort: bring up a local hub if none is listening
         except Exception: pass
-        if not hasattr(agent, '_hub_inbox'): agent._hub_inbox = []
         host_q, orig_put, orig_abort = [], getattr(agent, 'put_task', None), getattr(agent, 'abort', None)
-        agent._hub = HubClient(name or getattr(agent, 'name', 'agent'), put_task or _put,
+        agent._hub = HubClient(name or getattr(agent, 'name', 'agent'), _put,
                                get_outputs or (lambda: agent.all_outputs), abort or orig_abort,
                                llm=llm or (_llm if hasattr(agent, 'list_llms') else None),
                                inject=inject or (_inject if hasattr(agent, 'intervene') else None),
                                state=lambda: {'run': bool(getattr(agent, 'is_running', False)),
+                                              **_suggest(),
                                               'llm': getattr(getattr(agent, 'llmclient', None), 'name', '')},
-                               on_ev=on_ev, sub=sub, fixed=fixed, extra_ops=extra_ops)
+                               on_ev=on_ev, sub=sub, fixed=fixed, extra_ops={'suggest': _suggest, **(extra_ops or {})})
         agent._hub._host_q = host_q
         if callable(orig_put):
             def _wput(q, *a, **k):
@@ -197,11 +203,7 @@ def connect(agent, name=None, put_task=None, get_outputs=None, abort=None, fold=
 def phone_session():
     from agentmain import GenericAgent
     agent = GenericAgent()
-    def put(text):
-        if text == '/exit': return lambda: (agent.abort(), agent.task_queue.put('exit'))
-        if agent.is_running: return {'error': 'busy', 'code': 'busy'}
-        agent.put_task(text, source='hub')
-    client = connect(agent, 'phone', put_task=put)
+    client = connect(agent, 'phone')
     agent.run()
     client.close()
 
@@ -216,10 +218,10 @@ if __name__ == '__main__':
     if not os.environ.get('GA_HUB_TOKEN'):                                   # env > persisted file > fresh random
         try: TOKEN = open(TOKEN_FILE, encoding='utf-8').read().strip() or TOKEN
         except OSError: pass
-    try:
-        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
-        with open(TOKEN_FILE, 'w', encoding='utf-8') as f: f.write(TOKEN)
-    except OSError: pass
+        try:  # only persist a token we generated/loaded; env-supplied (tests, launchers) must not clobber the real one
+            os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+            with open(TOKEN_FILE, 'w', encoding='utf-8') as f: f.write(TOKEN)
+        except OSError: pass
     STATUS = {'offline': 404, 'gone': 404, 'timeout': 504, 'nosupport': 501, 'badop': 400, 'busy': 409, 'idle': 409}
     p2p = None
     @asynccontextmanager
@@ -241,6 +243,9 @@ if __name__ == '__main__':
         r = await call_next(req); r.set_cookie('ga_hub_t', TOKEN, httponly=True, samesite='lax'); return r
     async def ask(name, msg, timeout=15):
         if name not in peers: return {'error': f'peer {name} offline', 'code': 'offline'}
+        if msg.get('text') == '/exit' and msg['op'] == 'put_task':  # process may exit before a reply
+            await peers[name].send_text(json.dumps(msg))
+            return {'ok': 1}
         seq[0] += 1; rid = seq[0]
         waits[rid] = fut = asyncio.get_running_loop().create_future()
         try:
@@ -350,6 +355,8 @@ if __name__ == '__main__':
         return out(await ask('host', {'op': 'host', 'act': 'stop', 'peer': name})) if 'host' in peers else {'ok': 1}
     @app.get('/api/{name}/llms')
     async def api_llms(name: str): return out(await ask(name, {'op': 'llm'}))
+    @app.post('/api/{name}/suggest')
+    async def api_suggest(name: str, body: dict): return out(await ask(name, {'op': 'suggest', **{k: body[k] for k in ('loop', 'mode') if k in body}}))
     @app.post('/api/{name}/llm')
     async def api_llm(name: str, body: dict): return out(await ask(name, {'op': 'llm', 'no': int(body.get('no', -1))}))
     # ---- optional P2P pairing; delete this block to remove it completely ----

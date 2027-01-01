@@ -16,7 +16,7 @@ result = ask_vision(image, prompt="描述图片内容", timeout=60)
 # 仍使用 JPEG quality=80，并非无损编码；安卓适配保持同样默认值。
 # image: 文件路径(str/Path) 或 PIL Image
 # backend: 'openai'(默认) | 'claude' | 'modelscope' | 'auto'
-# 默认配置: native_oai_config_dsv4f_11 (mydsv41f / deepseek-v41-flash)
+# OpenAI 配置名以 vision_api.OPENAI_CONFIG_KEY 为准；音频问答默认复用此配置，见 audio_analysis_sop.md。
 # 已实测文字图和无文字彩色几何图；旧 native_oai_config_dsv4f 测试返回“没有图片”，勿混用
 # 旧xAI配置 native_oai_config0 可手动切回（代理随配置）
 # 旧配置 native_oai_config15 返回 HTTP 503；备用 native_oai_config_fr113 曾实测识图成功

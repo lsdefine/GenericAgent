@@ -15,6 +15,8 @@
   <a href="https://github.com/JinyiHan99/GA-Technical-Report"><img src="https://img.shields.io/badge/Code_%26_Data-Reproduction-181717?style=flat-square&logo=github" alt="Reproduction Repo"/></a>
   <a href="https://datawhalechina.github.io/hello-generic-agent/"><img src="https://img.shields.io/badge/Tutorial-Datawhale-blue?style=flat-square" alt="Tutorial"/></a>
   <a href="https://fudankw.cn/sophub"><img src="https://img.shields.io/badge/Skill_Hub-Sophub-purple?style=flat-square" alt="Sophub"/></a>
+  <a href="https://github.com/lsdefine/GenericAgent/releases/download/v0.3.0/GAgent-2.34.0-141.apk"><img src="https://img.shields.io/badge/Android_APK-16834B?style=flat-square&amp;logo=android&amp;logoColor=white" alt="Android APK"/></a>
+  <a href="http://fudankw.cn:9000/files/GAgent-latest.apk"><img src="https://img.shields.io/badge/APK_国内下载-1677C8?style=flat-square" alt="APK 国内下载"/></a>
 </p>
 
 <p>
@@ -381,6 +383,10 @@ For reCAPTCHA v3, `0.9` is not a "checkbox solved" result; it is the high-confid
 - **2026-12-25** — 🖥️ **Desktop v0.3.0**: Organize work by project on Windows, macOS and Linux.
 - **2026-12-15** — 👁️ **GA Live**: GA sees your screen and hears audio in real time as it works.
 - **2026-08-06** — 🔗 **P2P remote access**: Pair your phone with a PC to access GA sessions remotely.
+
+<details>
+<summary>Earlier updates</summary>
+
 - **2026-05-23** — 🆕 **TUI v3 released** (`frontends/tui_v3.py`). Block-based scrollback with proper resize reflow, per-terminal color profile for cross-terminal parity, and feature parity with v2.
 - **2026-05-18** — 🆕 **Morphling mode**. Project-level skill absorption — extract goal + tests from any external repo, then decide per component: call, rewrite, or discard. See `memory/morphling_sop.md`.
 - **2026-05-17** — 🆕 **Goal Hive mode**. Multi-worker cooperative Goal mode — BBS-coordinated master/workers running long-horizon objectives in parallel. See `memory/goal_hive_sop.md`.
@@ -395,6 +401,8 @@ For reCAPTCHA v3, `0.9` is not a "checkbox solved" result; it is the high-confid
 - **2026-03-08** — [Released "Dintal Claw" — a GenericAgent-powered government-affairs bot](https://mp.weixin.qq.com/s/eiEhwo-j6S-WpLxgBnNxBg) *(Chinese)*.
 - **2026-03-01** — [Featured by Jiqizhixin (机器之心)](https://mp.weixin.qq.com/s/uVWpTTF5I1yzAENV_qm7yg) *(Chinese)*.
 - **2026-01-16** — GenericAgent **V1.0** public release.
+
+</details>
 
 ---
 
@@ -758,6 +766,10 @@ GA Web 工具运行在**真实、持久化的 Chrome/Chromium 会话**中，而�
 - **2026-12-25** — 🖥️ **Desktop v0.3.0**：在 Windows、macOS 和 Linux 上按项目管理任务。
 - **2026-12-15** — 👁️ **GA Live**：GA 执行任务时可实时观察屏幕、聆听声音。
 - **2026-08-06** — 🔗 **P2P 远程连接**：手机与电脑配对后，可远程访问 GA 会话。
+
+<details>
+<summary>查看更早的动态</summary>
+
 - **2026-05-23** — 🆕 **TUI v3 正式发布**（`frontends/tui_v3.py`）。基于块的滚屏回看 + 正确的 resize 重排，每终端独立配色保证跨终端一致，并与 v2 达成功能对齐。
 - **2026-05-18** — 🆕 **Morphling 模式**。项目级能力吞噬 —— 从任意外部仓库抽取目标与测例后，对每个核心组件分别决定调用、重写或舍弃。详见 `memory/morphling_sop.md`。
 - **2026-05-17** — 🆕 **Goal Hive 模式**。多 worker 协作版 Goal —— Master/Worker 通过 BBS 协同推进长程目标。详见 `memory/goal_hive_sop.md`。
@@ -772,6 +784,8 @@ GA Web 工具运行在**真实、持久化的 Chrome/Chromium 会话**中，而�
 - **2026-03-08** — [发布以 GenericAgent 为核心的"政务龙虾" Dintal Claw](https://mp.weixin.qq.com/s/eiEhwo-j6S-WpLxgBnNxBg)。
 - **2026-03-01** — [被机器之心报道](https://mp.weixin.qq.com/s/uVWpTTF5I1yzAENV_qm7yg)。
 - **2026-01-16** — GenericAgent **V1.0** 公开版本发布。
+
+</details>
 
 ---
 

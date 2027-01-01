@@ -5,8 +5,7 @@ import ast, atexit, glob, json, os, random, re, shutil, threading, time
 _LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         'temp', 'model_responses')
 _LOG_GLOB = os.path.join(_LOG_DIR, 'model_responses_*.txt')
-_BLOCK_RE = re.compile(r'^=== (Prompt|Response) ===.*?\n(.*?)(?=^=== (?:Prompt|Response) ===|\Z)',
-                       re.DOTALL | re.MULTILINE)
+_BLOCK_RE = re.compile(r'^=== (Prompt|Response) ===[^\n]*(?:\n|\Z)', re.M)
 _SUMMARY_RE = re.compile(r'<summary>\s*(.*?)\s*</summary>', re.DOTALL)
 _ROUND_HEADER_RE = re.compile(rb'^=== (Prompt|Response) ===', re.MULTILINE)
 _ROUNDS_CACHE_PATH = os.path.join(os.path.expanduser('~'), '.genericagent', 'continue_rounds_cache.json')
@@ -21,9 +20,16 @@ def _rel_time(mtime):
     if d < 86400: return f'{d // 3600}小时前'
     return f'{d // 86400}天前'
 
+def _blocks(text):
+    parts = _BLOCK_RE.split(text or '')
+    if not parts[-1] and text and not text.endswith('\n'):
+        del parts[-2:]  # A truncated final header ends the previous block but has no body.
+    return list(zip(parts[1::2], parts[2::2]))
+
+
 def _pairs(content):
-    blocks, pairs, pending = _BLOCK_RE.findall(content or ''), [], None
-    for label, body in blocks:
+    pairs, pending = [], None
+    for label, body in _blocks(content):
         if label == 'Prompt': pending = body.strip()
         elif pending is not None:
             pairs.append((pending, body.strip())); pending = None
@@ -35,7 +41,7 @@ def _last_user(text):
     newest-first, returning the first one `_user_text` accepts (it drops
     tool_result continuations + all _INJECT_MARKERS). Better preview anchor than
     the first prompt — reflects what the session was most recently about."""
-    for label, body in reversed(_BLOCK_RE.findall(text or '')):
+    for label, body in reversed(_blocks(text)):
         if label == 'Prompt':
             t = _user_text(body)
             if t:
@@ -76,7 +82,7 @@ def parse_native_log(path, allow_empty=False):
         # Native-looking but incomplete logs (e.g. dangling Prompt without Response)
         # have block headers but no complete pairs. For worldline's allow_empty mode
         # this means "0 completed rounds", not "parse failed → trust live history".
-        if allow_empty and (_is_empty_log(path) or _BLOCK_RE.findall(content or '')):
+        if allow_empty and (_is_empty_log(path) or _blocks(content)):
             return []
         return None
     return _parse_native_history(pairs)
@@ -469,6 +475,12 @@ def strip_project_mode(text: str) -> str:
     return _PM_BLOCK_RE.sub("", text or "")
 
 
+def _prompt_blocks(prompt):
+    try: msg = prompt if isinstance(prompt, dict) else json.loads(prompt)
+    except Exception: return []
+    return (msg.get('content') or []) if isinstance(msg, dict) else []
+
+
 def _user_text(prompt_body):
     """User-typed text from a prompt JSON; '' if this is an agent auto-continuation.
 
@@ -478,10 +490,7 @@ def _user_text(prompt_body):
     regenerate prompts, [DANGER] guards, etc.). Real first-prompts only contain
     one plain text block with no injection markers.
     """
-    try: msg = json.loads(prompt_body)
-    except Exception: return ''
-    if not isinstance(msg, dict): return ''
-    blocks = msg.get('content', []) or []
+    blocks = _prompt_blocks(prompt_body)
     if any(isinstance(b, dict) and b.get('type') == 'tool_result' for b in blocks):
         return ''
     for blk in blocks:
@@ -540,11 +549,8 @@ def _format_tool_result(content):
 
 def _tool_results_from_prompt(prompt_body):
     """Return {tool_use_id: formatted_fence} from a Prompt JSON's content blocks."""
-    try: msg = json.loads(prompt_body)
-    except Exception: return {}
-    if not isinstance(msg, dict): return {}
     out = {}
-    for blk in msg.get('content', []) or []:
+    for blk in _prompt_blocks(prompt_body):
         if isinstance(blk, dict) and blk.get('type') == 'tool_result':
             tid = blk.get('tool_use_id') or ''
             if tid: out[tid] = _format_tool_result(blk.get('content'))
@@ -556,7 +562,7 @@ def _format_response_segment(response_body, tool_results):
     matching tool_result fences. Mirrors agent_loop verbose output so fold_turns
     sees the same string shape as live mode.
     """
-    try: blocks = ast.literal_eval(response_body)
+    try: blocks = response_body if isinstance(response_body, list) else ast.literal_eval(response_body)
     except Exception: return ''
     if not isinstance(blocks, list): return ''
     texts, tool_parts = [], []
@@ -747,44 +753,34 @@ def extract_ui_messages(path):
     return extract_ui_messages_text(content)
 
 
-def extract_ui_messages_text(content):
+def extract_ui_messages_text(content, pairs=None):
     """Replay log text, including archive members, without extracting to disk."""
-    pairs = _pairs(content)
+    if pairs is None: pairs = _pairs(content)
     if not pairs: return []
-    # tool_results live in the *next* Prompt's content; index look-ahead.
-    next_tr = [{} for _ in pairs]
-    for i in range(len(pairs) - 1):
-        next_tr[i] = _tool_results_from_prompt(pairs[i + 1][0])
-
     stamps = re.findall(r'^=== Prompt ===\s+(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', content, re.M)
-    out, assistant, round_turn = [], None, 0
+    out, steps = [], None
     for i, (prompt, response) in enumerate(pairs):
         try:
             ts = time.mktime(time.strptime(stamps[i], '%Y-%m-%d %H:%M:%S'))
         except (IndexError, ValueError, OverflowError):
             ts = None
         user = _user_text(prompt)
-        seg = _format_response_segment(response, next_tr[i])
+        # Tool results are in the next prompt. Desktop passes already decoded pairs.
+        results = _tool_results_from_prompt(pairs[i + 1][0]) if i + 1 < len(pairs) else {}
+        seg = _format_response_segment(response, results)
         if user:
-            if assistant is not None: out.append(assistant)
             out.append({'role': 'user', 'content': user, 'ts': ts})
-            # Turn 1 marker too — agent_loop yields one per LLM call, including the
-            # first, so fold_turns treats every non-last call uniformly as a fold.
-            step = f"\n\n**LLM Running (Turn 1) ...**\n\n{seg}"
-            assistant = {'role': 'assistant', 'ts': ts,
-                         'content': step, 'turn_segs': [step]}
-            round_turn = 1
-        else:
-            if assistant is None:
-                assistant = {'role': 'assistant', 'content': '', 'turn_segs': []}
-                round_turn = 1
-            round_turn += 1
-            marker = f"\n\n**LLM Running (Turn {round_turn}) ...**\n\n"
-            step = marker + seg
-            assistant['turn_segs'].append(step)
-            assistant['content'] = (assistant['content'] or '') + step
-    if assistant is not None: out.append(assistant)
-    return [m for m in out if (m.get('content') or '').strip()]
+        if user or steps is None:
+            steps = []
+            assistant = {'role': 'assistant', 'turn_segs': steps}
+            if user: assistant['ts'] = ts
+            out.append(assistant)
+            turn = 1 if user else 2  # Logs starting mid-round begin with a continuation.
+        steps.append(f"\n\n**LLM Running (Turn {turn}) ...**\n\n{seg}")
+        turn += 1
+    for msg in out:
+        if 'turn_segs' in msg: msg['content'] = ''.join(msg['turn_segs'])
+    return out
 
 
 def handle_frontend_command(agent, query, exclude_pid=None):

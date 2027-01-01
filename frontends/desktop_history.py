@@ -57,20 +57,20 @@ def _first_time(text):
     return 0
 
 
-def _matches(text, ref):
+def _matching_pairs(text, ref):
     started = _first_time(text)
     expected = ref.get('started_at', 0)
     if not started or not expected or abs(started - expected) > 300:
-        return False
+        return []
     anchor = preview(ref.get('first_message'))
     if not anchor:
-        return False
+        return []
     pairs = _pairs(text)
     if not pairs:
-        return False
+        return []
     # Native prompts may prepend attachment paths; raw archives contain USER markers.
     prompt = _user_text(pairs[0][0]) or pairs[0][0]
-    return anchor in prompt
+    return pairs if anchor in prompt else []
 
 
 def resolve(root, ref):
@@ -89,8 +89,8 @@ def resolve(root, ref):
                 if not started or abs(started - ref.get('started_at', 0)) > 300:
                     continue
                 text = head + f.read()
-            if _matches(text, ref):
-                return text, {**ref, 'name': path.name, 'started_at': started}
+            if pairs := _matching_pairs(text, ref):
+                return text, pairs, {**ref, 'name': path.name, 'started_at': started}
         except OSError:
             continue
     stamp = ref.get('started_at', 0)
@@ -110,26 +110,27 @@ def resolve(root, ref):
                     if Path(member.filename).name[:9] not in prefixes or not member.filename.endswith('.txt'):
                         continue
                     text = z.read(member).decode('utf-8', errors='replace')
-                    if _matches(text, ref):
-                        return text, {**ref, 'started_at': _first_time(text)}
+                    if pairs := _matching_pairs(text, ref):
+                        return text, pairs, {**ref, 'started_at': _first_time(text)}
         except (OSError, zipfile.BadZipFile, RuntimeError):
             continue
     for path in l4.glob('*.txt'):
         if path.name[:9] in prefixes:
             try:
                 text = path.read_text(encoding='utf-8', errors='replace')
-                if _matches(text, ref):
-                    return text, {**ref, 'started_at': _first_time(text)}
+                if pairs := _matching_pairs(text, ref):
+                    return text, pairs, {**ref, 'started_at': _first_time(text)}
             except OSError:
                 pass
     return None
 
 
-def replay(text):
-    pairs = _pairs(text)
+def replay(text, pairs=None):
+    if pairs is None: pairs = _pairs(text)
     native = _parse_native_history(pairs) if pairs else None
     if native is not None:
-        return extract_ui_messages_text(text), native
+        decoded = [(u, a['content']) for u, a in zip(native[::2], native[1::2])]
+        return extract_ui_messages_text(text, decoded), native
     # Raw logs / stripped L4: replay preserved prose; continuation is semantic.
     messages = []
     for prompt, response in pairs:
@@ -153,12 +154,12 @@ def load(root, item):
         result = resolve(root, ref)
         if result is None:
             continue
-        text, located = result
-        identity = (located.get('name'), _first_time(text))
+        text, pairs, located = result
+        identity = (located.get('name'), located['started_at'])
         if identity in seen:
             continue
         seen.add(identity)
-        ui, native = replay(text)
+        ui, native = replay(text, pairs)
         if not ui:
             continue
         found.append(located)

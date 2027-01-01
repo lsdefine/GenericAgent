@@ -1,7 +1,36 @@
 // Default desktop chat UI. Native ES module: no JSX, npm or build step.
 // h is React.createElement; slots are live host elements (not HTML strings).
-export function chatLayout({ h, empty, body, composer }) {
-  return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined }, body, composer);
+export function chatLayout(props) {
+  const { h, empty, body, composer } = props;
+  return h('div', { className: 'chat-view-root', 'data-empty': empty || undefined },
+    body ?? (empty && welcome(props)), composer);
+}
+
+function welcome({ h, lang, icons, wordmarkLight, wordmarkDark, editorRef }) {
+  const presets = [
+    [icons.flag, '目标模式', 'Goal mode',
+      'Enter Goal mode: read L3 goal mode SOP, autonomously achieve the goal I describe next.'],
+    [icons.lightning, '自主行动', 'Autonomous mode',
+      'Enter autonomous mode: read memory/autonomous_operation_sop.md, select or plan tasks, execute independently and produce a report.'],
+    [icons.share, '集群协作', 'Hive',
+      'Start Goal Hive mode: follow hive SOP, spawn multiple workers to collaboratively achieve my next goal.'],
+    [icons.shield, '深度复核', 'Deep review',
+      'Enter reviewer mode: rigorously critique the latest output, check each item and report issues.'],
+    [icons.search, '找点事做', 'Find me work',
+      'Analyze my situation using the autonomous planning approach, generate a batch of TODOs that would interest me.'],
+  ];
+  function insert(prompt) {
+    const editor = editorRef.current;
+    editor?.focus();
+    editor?.setText(`${prompt} ${editor.getText()}`);
+  }
+  return h('div', { 'data-slot': 'empty-state-root' },
+    h('div', { 'data-slot': 'empty-state-wordmark' },
+      h('img', { src: wordmarkLight, alt: 'GenericAgent', className: 'empty-state-wordmark-light' }),
+      h('img', { src: wordmarkDark, alt: 'GenericAgent', className: 'empty-state-wordmark-dark' })),
+    h('div', { 'data-slot': 'empty-state-presets' }, presets.map(([Icon, zh, en, prompt]) =>
+      h('button', { key: en, type: 'button', className: 'empty-state-preset-btn', onClick: () => insert(prompt) },
+        h(Icon, { size: 'small', className: 'empty-state-preset-icon' }), lang === 'en' ? en : zh))));
 }
 
 // Main chat only. Arrange the live controls here; keep the editor's ref and handlers.

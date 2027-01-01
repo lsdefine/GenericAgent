@@ -525,7 +525,7 @@ function Sidebar({ runtime, actions, state, t, lang }) {
   const [searchQuery, setSearchQuery] = useState("");
   const [olderOpen, setOlderOpen] = useState(false);
   const query = searchQuery.trim().toLowerCase();
-  const time = s => Number(s.updatedAt || s.createdAt || 0);
+  const time = s => Number(s.orderAt || s.updatedAt || s.createdAt || 0);
   const sorted = [...sessions].sort((a,b) => time(b) - time(a));
   const visible = [], older = [];
   sorted.forEach((s, i) => {

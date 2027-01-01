@@ -1049,14 +1049,26 @@ class AgentManager:
         sess.status = "error" if error else "idle"
         emit_session_state(sess, sess.status)
 
-    def messages(self, sid: str, after: int = 0, limit: int = 200) -> dict:
+    def messages(self, sid: str, after: int = 0, limit: int = 200, *, before=0, turns=0) -> dict:
         with self.lock:
             sess = self.sessions.get(sid)
             if not sess:
                 raise web.HTTPNotFound(text=json.dumps({"error": f"session not found: {sid}"}, ensure_ascii=False), content_type="application/json")
-            msgs = [m for m in sess.messages if int(m.get("id", 0)) > after]
-            if limit > 0:
-                msgs = msgs[-limit:]
+            # Both display_messages and add_message assign consecutive one-based IDs.
+            end = min(len(sess.messages), before - 1) if before else len(sess.messages)
+            start = max(0, after)
+            if turns:
+                for i in range(end - 1, start - 1, -1):
+                    if sess.messages[i]["role"] == "user":
+                        turns -= 1
+                        if not turns:
+                            start = i
+                            break
+            elif limit > 0:
+                start = max(start, end - limit)
+            msgs = sess.messages[start:end]
+            if before:
+                return {"messages": msgs}
             import plan_state
             return {
                 "sessionId": sid,
@@ -1184,6 +1196,15 @@ except Exception:
 # Transport layer: WS state push
 # ---------------------------------------------------------------------------
 
+def _compact(msg):
+    # Only omit a losslessly reconstructible body; never mutate shared history.
+    parts = msg.get("turn_segs")
+    if parts and msg.get("content") == "".join(parts):
+        msg = msg.copy()
+        del msg["content"]
+    return msg
+
+
 class WsHub:
     def __init__(self):
         self.websockets: Set[web.WebSocketResponse] = set()
@@ -1194,11 +1215,14 @@ class WsHub:
             asyncio.run_coroutine_threadsafe(self._broadcast(obj), self.loop)
 
     async def _broadcast(self, obj: dict):
-        data = json.dumps(obj, ensure_ascii=False, default=str)
+        frames = {}
         dead = set()
         for ws in list(self.websockets):
+            compact = obj.get("type") == "partial-update" and ws.get("compact", False)
+            if compact not in frames:
+                frames[compact] = json.dumps(_compact(obj) if compact else obj, ensure_ascii=False, default=str)
             try:
-                await ws.send_str(data)
+                await ws.send_str(frames[compact])
             except Exception:
                 dead.add(ws)
         self.websockets.difference_update(dead)
@@ -1739,6 +1763,7 @@ async def ws_handler(request):
         )
     ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
+    ws["compact"] = request.query.get("compact") == "1"
     hub.websockets.add(ws)
     await ws.send_str(json.dumps({
         "type": "bridge-ready",
@@ -2100,7 +2125,14 @@ async def messages_handler(request):
     sid = request.match_info["sid"]
     after = int(request.query.get("after") or request.query.get("afterId") or 0)
     limit = int(request.query.get("limit") or 200)
-    return json_ok(manager.messages(sid, after=after, limit=limit))
+    before = max(0, int(request.query.get("before") or 0))
+    turns = max(0, int(request.query.get("turns") or 0))
+    data = manager.messages(sid, after=after, limit=limit, before=before, turns=turns)
+    if request.query.get("compact") == "1":
+        data["messages"] = [_compact(m) for m in data["messages"]]
+        if data.get("partial"):
+            data["partial"] = _compact(data["partial"])
+    return json_ok(data)
 
 
 async def cancel_handler(request):

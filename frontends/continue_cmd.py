@@ -366,10 +366,10 @@ def _current_log_path(pid=None):
     return os.path.join(_LOG_DIR, f'model_responses_{pid}.txt')
 
 
-def _snapshot_current_log(pid=None):
-    """Persist current PID log as a standalone recoverable snapshot, then clear it."""
-    path = _current_log_path(pid)
-    if not os.path.isfile(path):
+def _snapshot_current_log(pid=None, path=None):
+    """Persist the active log as a standalone recoverable snapshot, then clear it."""
+    path = _current_log_path(pid) if path is None else path
+    if not path or not os.path.isfile(path):
         return None
     try:
         with open(path, encoding='utf-8', errors='replace') as fh:
@@ -395,7 +395,7 @@ def reset_conversation(agent, message='🆕 已开启新对话，当前上下文
         agent.abort()
     except Exception:
         pass
-    _snapshot_current_log()
+    _snapshot_current_log(path=getattr(agent, 'log_path', None))
     if hasattr(agent, 'history'):
         agent.history = []
     for client in _agent_clients(agent):
@@ -438,24 +438,14 @@ def restore(agent, path):
     n = sum(1 for l in summary if l.startswith('[USER]: '))
     return f'⚠️ 非 native 格式，已降级恢复 {n} 轮摘要（{name}）\n(请输入新问题继续)', False
 
+_CONTINUE_RE = re.compile(r'/continue(?:\s+(\d+))?')
+
+
 def handle(agent, query, display_queue):
     """Dispatch /continue or /continue N. Returns None if consumed else original query."""
-    s = (query or '').strip()
-    if s == '/continue':
-        display_queue.put({'done': format_list(list_sessions(exclude_pid=os.getpid())), 'source': 'system'})
-        return None
-    m = re.match(r'/continue\s+(\d+)\s*$', s)
-    if m:
-        sessions = list_sessions(exclude_pid=os.getpid())
-        idx = int(m.group(1)) - 1
-        if not (0 <= idx < len(sessions)):
-            display_queue.put({'done': f'❌ 索引越界（有效范围 1-{len(sessions)}）', 'source': 'system'})
-            return None
-        reset_conversation(agent, message=None)
-        msg, _ = restore(agent, sessions[idx][0])
-        display_queue.put({'done': msg, 'source': 'system'})
-        return None
-    return query
+    if not _CONTINUE_RE.fullmatch((query or '').strip()): return query
+    display_queue.put({'done': handle_frontend_command(agent, query), 'source': 'system'})
+    return None
 
 
 _INJECT_MARKERS = ('### [WORKING MEMORY]', '[SYSTEM TIPS]', '[SYSTEM]', '[System]',
@@ -785,20 +775,25 @@ def extract_ui_messages_text(content, pairs=None):
 
 def handle_frontend_command(agent, query, exclude_pid=None):
     """Frontend-friendly /continue entry that returns text directly."""
-    s = (query or '').strip()
-    exclude_pid = os.getpid() if exclude_pid is None else exclude_pid
-    if s == '/continue':
-        return format_list(list_sessions(exclude_pid=exclude_pid))
-    m = re.match(r'/continue\s+(\d+)\s*$', s)
+    return continue_with_path(agent, query, exclude_pid)[0]
+
+
+def continue_with_path(agent, query, exclude_pid=None):
+    """Return the command result and the restored log path for UI replay."""
+    m = _CONTINUE_RE.fullmatch((query or '').strip())
     if not m:
-        return '用法: /continue 或 /continue N'
-    sessions = list_sessions(exclude_pid=exclude_pid)
+        return '用法: /continue 或 /continue N', None
+    active = getattr(agent, 'log_path', None)
+    if active is None and exclude_pid is None: exclude_pid = os.getpid()
+    sessions = list_sessions(exclude_pid=exclude_pid, exclude_log=os.path.basename(active or ''))
+    if not sessions or m.group(1) is None: return format_list(sessions), None
     idx = int(m.group(1)) - 1
     if not (0 <= idx < len(sessions)):
-        return f'❌ 索引越界（有效范围 1-{len(sessions)}）'
+        return f'❌ 索引越界（有效范围 1-{len(sessions)}）', None
+    target = sessions[idx][0]
     reset_conversation(agent, message=None)
-    msg, _ = restore(agent, sessions[idx][0])
-    return msg
+    msg, is_full = restore(agent, target)
+    return msg, target if is_full else None
 
 
 # ===========================================================================

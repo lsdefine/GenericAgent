@@ -376,6 +376,11 @@ For reCAPTCHA v3, `0.9` is not a "checkbox solved" result; it is the high-confid
 
 ## 📅 Roadmap & News
 
+- **2027-01-01** — 📱 **GAndroid v2.34.0**: Automate phone apps, see and hear your surroundings, and control GA across multiple PCs.
+- **2026-12-28** — 💡 **Suggest & Loop**: GA suggests next steps and can act on them automatically.
+- **2026-12-25** — 🖥️ **Desktop v0.3.0**: Organize work by project on Windows, macOS and Linux.
+- **2026-12-15** — 👁️ **GA Live**: GA sees your screen and hears audio in real time as it works.
+- **2026-08-06** — 🔗 **P2P remote access**: Pair your phone with a PC to access GA sessions remotely.
 - **2026-05-23** — 🆕 **TUI v3 released** (`frontends/tui_v3.py`). Block-based scrollback with proper resize reflow, per-terminal color profile for cross-terminal parity, and feature parity with v2.
 - **2026-05-18** — 🆕 **Morphling mode**. Project-level skill absorption — extract goal + tests from any external repo, then decide per component: call, rewrite, or discard. See `memory/morphling_sop.md`.
 - **2026-05-17** — 🆕 **Goal Hive mode**. Multi-worker cooperative Goal mode — BBS-coordinated master/workers running long-horizon objectives in parallel. See `memory/goal_hive_sop.md`.
@@ -748,6 +753,11 @@ GA Web 工具运行在**真实、持久化的 Chrome/Chromium 会话**中，而�
 
 ## 📅 路线图与最新动态
 
+- **2027-01-01** — 📱 **GAndroid v2.34.0**：自主操作手机、实时感知周围环境，远程操控多台电脑上的 GA。
+- **2026-12-28** — 💡 **Suggest & Loop**：GA 主动建议下一步，可自动采纳并继续执行。
+- **2026-12-25** — 🖥️ **Desktop v0.3.0**：在 Windows、macOS 和 Linux 上按项目管理任务。
+- **2026-12-15** — 👁️ **GA Live**：GA 执行任务时可实时观察屏幕、聆听声音。
+- **2026-08-06** — 🔗 **P2P 远程连接**：手机与电脑配对后，可远程访问 GA 会话。
 - **2026-05-23** — 🆕 **TUI v3 正式发布**（`frontends/tui_v3.py`）。基于块的滚屏回看 + 正确的 resize 重排，每终端独立配色保证跨终端一致，并与 v2 达成功能对齐。
 - **2026-05-18** — 🆕 **Morphling 模式**。项目级能力吞噬 —— 从任意外部仓库抽取目标与测例后，对每个核心组件分别决定调用、重写或舍弃。详见 `memory/morphling_sop.md`。
 - **2026-05-17** — 🆕 **Goal Hive 模式**。多 worker 协作版 Goal —— Master/Worker 通过 BBS 协同推进长程目标。详见 `memory/goal_hive_sop.md`。

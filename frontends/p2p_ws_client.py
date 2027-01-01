@@ -674,19 +674,6 @@ _HTTP_HOP = {
 }
 
 
-def _http_modules():
-    """The base P2P channel stays dependency-light; HTTP support is optional."""
-    try:
-        import aiohttp
-        from aiohttp import web
-        from multidict import CIMultiDict
-    except ImportError as exc:
-        raise RuntimeError(
-            'HTTP tunnelling requires aiohttp: pip install "p2p-ws[http]"'
-        ) from exc
-    return aiohttp, web, CIMultiDict
-
-
 def _safe_headers(items, drop=()):
     blocked = _HTTP_HOP | {str(name).lower() for name in drop}
     return [(str(k), str(v)) for k, v in items if str(k).lower() not in blocked]
@@ -750,7 +737,7 @@ class HTTPExporter:
     async def start(self):
         if self._receiver:
             return self
-        aiohttp, _, _ = _http_modules()
+        import aiohttp  # optional; only the exporting side needs it
         _claim_receiver(self.socket, self)
         try:
             self._session = aiohttp.ClientSession(
@@ -799,7 +786,7 @@ class HTTPExporter:
                 if (parts.scheme or parts.netloc or parts.fragment
                         or not parts.path.startswith("/") or ".." in segments):
                     status, body = 400, b"invalid relative HTTP target"
-                elif not any(parts.path.startswith(prefix) for prefix in self.allow):
+                elif not parts.path.startswith(self.allow):
                     status, body = 403, b"path not allowed"
                 else:
                     request_body = _decode_body(message.get("body", ""), self.max_body)
@@ -865,171 +852,8 @@ class HTTPExporter:
         await self._closed.wait()
 
     async def serve_forever(self):
-        await self.start()
-        await self.wait_closed()
-
-    async def __aenter__(self):
-        return await self.start()
-
-    async def __aexit__(self, *_):
-        await self.close()
-
-
-class HTTPLocalProxy:
-    """Expose the peer's exported HTTP origin as a local aiohttp server."""
-
-    def __init__(
-        self, socket, listen=("127.0.0.1", 0), *, cors="loopback",
-        timeout=30, max_body=8 * 1024 * 1024, allow_public=False,
-    ):
-        host, port = listen
-        host = str(host)
-        if not allow_public and host not in ("127.0.0.1", "::1", "localhost"):
-            raise ValueError("HTTPLocalProxy is loopback-only by default")
-        self.socket, self.listen = socket, (host, int(port))
-        self.cors, self.timeout, self.max_body = cors, float(timeout), int(max_body)
-        self.allow_public = bool(allow_public)
-        self._app = self._runner = self._site = self._receiver = None
-        self._pending, self._closed = {}, asyncio.Event()
-        self._counter = 0
-        self.last_used = time.monotonic()  # 供上层回收空闲代理
-
-    async def start(self):
-        if self._runner:
-            return self
-        _, web, _ = _http_modules()
-        _claim_receiver(self.socket, self)
-        try:
-            self._app = web.Application(client_max_size=self.max_body)
-            self._app.router.add_route("*", "/{tail:.*}", self._handle)
-            self._runner = web.AppRunner(self._app, access_log=None)
-            await self._runner.setup()
-            self._site = web.TCPSite(self._runner, *self.listen)
-            await self._site.start()
-            sockets = getattr(self._site, "_server", None).sockets or ()
-            if sockets:
-                address = sockets[0].getsockname()
-                self.url = f"http://{address[0] if ':' not in str(address[0]) else '[' + address[0] + ']'}:{address[1]}"
-                self.listen = (address[0], address[1])
-            self._receiver = asyncio.create_task(self._receive())
-        except Exception:
-            _release_receiver(self.socket, self)
-            if self._runner:
-                await self._runner.cleanup()
-                self._runner = self._site = None
-            raise
-        return self
-
-    def _cors_headers(self, request):
-        if self.cors is False or self.cors is None:
-            return {}
-        origin = request.headers.get("Origin")
-        if self.cors == "*":
-            return {"Access-Control-Allow-Origin": "*"}
-        if self.cors == "loopback":
-            allowed = not origin or origin.startswith(("http://127.0.0.1:", "http://localhost:", "http://[::1]:"))
-            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"} if allowed and origin else {}
-        if isinstance(self.cors, str):
-            return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"} if origin == self.cors else {}
-        allowed = origin in self.cors if origin else False
-        return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"} if allowed else {}
-
-    async def _handle(self, request):
-        self.last_used = time.monotonic()
-        _, web, _ = _http_modules()
-        cors_headers = self._cors_headers(request)
-        if request.method == "OPTIONS":
-            headers = {**cors_headers,
-                       "Access-Control-Allow-Methods": "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS",
-                       "Access-Control-Allow-Headers": request.headers.get("Access-Control-Request-Headers", "Content-Type")}
-            return web.Response(status=204, headers=headers)
-        if request.headers.get("Content-Length"):
-            try:
-                if int(request.headers["Content-Length"]) > self.max_body:
-                    return web.Response(status=413, text="request body too large", headers=cors_headers)
-            except ValueError:
-                return web.Response(status=400, text="invalid content length", headers=cors_headers)
-        try:
-            body = await request.read()
-        except Exception as exc:
-            return web.Response(status=400, text=str(exc), headers=cors_headers)
-        if len(body) > self.max_body:
-            return web.Response(status=413, text="request body too large", headers=cors_headers)
-        self._counter += 1
-        request_id = f"{id(self):x}-{self._counter:x}"
-        message = {
-            "v": 1, "type": _HTTP_REQ, "id": request_id,
-            "method": request.method, "target": request.raw_path,
-            "headers": _safe_headers(request.headers.items()),
-            "body": base64.b64encode(body).decode("ascii"),
-        }
-        future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = future
-        try:
-            await self.socket.send(json.dumps(message, separators=(",", ":")))
-            response = await asyncio.wait_for(future, self.timeout)
-        except asyncio.TimeoutError:
-            return web.Response(status=504, text="P2P HTTP request timed out", headers=cors_headers)
-        except (ConnectionError, asyncio.CancelledError):
-            return web.Response(status=502, text="P2P connection closed", headers=cors_headers)
-        finally:
-            self._pending.pop(request_id, None)
-        if not isinstance(response, dict):
-            return web.Response(status=502, text="invalid P2P HTTP response", headers=cors_headers)
-        try:
-            status = int(response["status"])
-            response_body = _decode_body(response.get("body", ""), self.max_body)
-            headers = dict(_safe_headers(response.get("headers") or []))
-        except (KeyError, TypeError, ValueError) as exc:
-            return web.Response(status=502, text=f"invalid P2P HTTP response: {exc}", headers=cors_headers)
-        headers.update(cors_headers)
-        return web.Response(status=status, body=response_body, headers=headers)
-
-    async def _receive(self):
-        try:
-            while True:
-                raw = await self.socket.recv()
-                try:
-                    message = json.loads(raw) if isinstance(raw, str) else None
-                except (TypeError, json.JSONDecodeError):
-                    message = None
-                if isinstance(message, dict) and message.get("type") == _HTTP_RES:
-                    request_id = str(message.get("id", ""))
-                    future = self._pending.get(request_id)
-                    if future is not None and not future.done():
-                        future.set_result(message)
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            log.debug("HTTP local proxy stopped: %r", exc)
-        finally:
-            for future in tuple(self._pending.values()):
-                if not future.done():
-                    future.set_exception(ConnectionError("P2P connection closed"))
-            self._closed.set()
-
-    async def close(self):
-        if self._receiver:
-            self._receiver.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._receiver
-            self._receiver = None
-        for future in tuple(self._pending.values()):
-            if not future.done():
-                future.set_exception(ConnectionError("HTTP proxy closed"))
-        self._pending.clear()
-        if self._runner:
-            await self._runner.cleanup()
-            self._runner = self._site = self._app = None
-        _release_receiver(self.socket, self)
-        self._closed.set()
-
-    async def wait_closed(self):
-        await self._closed.wait()
-
-    async def serve_forever(self):
-        await self.start()
-        await self.wait_closed()
+        async with self:
+            await self.wait_closed()
 
     async def __aenter__(self):
         return await self.start()
@@ -1041,11 +865,6 @@ class HTTPLocalProxy:
 async def export_http(socket, upstream, **kwargs):
     """Create and start an :class:`HTTPExporter`."""
     return await HTTPExporter(socket, upstream, **kwargs).start()
-
-
-async def mount_http(socket, listen=("127.0.0.1", 0), **kwargs):
-    """Create and start an :class:`HTTPLocalProxy`."""
-    return await HTTPLocalProxy(socket, listen, **kwargs).start()
 
 
 ROOMS_FILE = Path.home() / ".p2p_ws" / "rooms.json"
@@ -1095,17 +914,6 @@ def load_room(name: str = "default", *, path=ROOMS_FILE):
         raise KeyError(f"saved room not found: {name}") from exc
 
 
-async def connect_saved(
-    name: str = "default", *, access_key: str = DEFAULT_ACCESS_KEY,
-    path=ROOMS_FILE, **kwargs
-):
-    """使用本机保存的 UUID 长期重连；另一端应使用相同的命名配对。"""
-    saved = load_room(name, path=path)
-    return await P2PSocket.connect(
-        saved["signal_url"], saved["room"], access_key=access_key, **kwargs
-    )
-
-
 @dataclass
 class Invite:
     """短码创建结果；显示 ``code``，本端调用 ``connect()`` 等待对方。"""
@@ -1127,10 +935,11 @@ async def create_code(
     signal_url: str, *, access_key: str = DEFAULT_ACCESS_KEY,
     name: str = "default", rooms_file=ROOMS_FILE,
 ) -> Invite:
-    """创建两分钟短码并保存 UUID，短码过期后仍可用 connect_saved 重连。"""
+    """创建短码；rooms_file=None 时只在内存中等待确认。"""
     url = signed_url(code_url(signal_url, "code/new"), "code:new", "", access_key)
     data = await _post_json(url)
-    save_room(signal_url, data["room"], name=name, path=rooms_file)
+    if rooms_file is not None:
+        save_room(signal_url, data["room"], name=name, path=rooms_file)
     return Invite(
         code=data["code"], room=data["room"], expires_at=data["expires_at"],
         signal_url=signal_url, access_key=access_key, name=name, rooms_file=rooms_file,
@@ -1140,17 +949,20 @@ async def connect_code(
     signal_url: str, code: str, *, access_key: str = DEFAULT_ACCESS_KEY,
     name: str = "default", rooms_file=ROOMS_FILE, **kwargs
 ):
-    """兑换一次性短码、保存所得 UUID 并立即连接创建者。"""
+    """兑换一次性短码，握手成功后才替换原配对。"""
     if not _CODE.fullmatch(str(code)):
         raise ValueError("code must be exactly 9 digits")
     code = str(code)
     url = signed_url(code_url(signal_url, "code/use") + f"?code={code}",
                      "code:use", code, access_key)
     data = await _post_json(url)
-    save_room(signal_url, data["room"], name=name, path=rooms_file)
-    return await P2PSocket.connect(
-        signal_url, data["room"], access_key=access_key, **kwargs
-    )
+    ws = await P2PSocket.connect(signal_url, data["room"], access_key=access_key, **kwargs)
+    try:
+        save_room(signal_url, data["room"], name=name, path=rooms_file)
+    except BaseException:
+        await ws.close()
+        raise
+    return ws
 
 
 # ---- 多人组：同一 UUID 即全部权限；名单走大厅，数据走两两派生的普通 1v1 房间 ----
@@ -1206,13 +1018,33 @@ class Group:
         self._wanted: set[str] = set()
         self._out: dict[str, asyncio.Task] = {}  # 本端主叫
         self._in: dict[str, asyncio.Task] = {}   # 对方呼入
+        self._links = set()  # 包括已被替换、仍在异步清理的连接
+
+    @property
+    def online(self):
+        return self._ws is not None
+
+    def enable_auto(self, *prefixes):
+        self.auto = prefixes
+        self._sync(self.members)
+
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self._links.add(task)
+        task.add_done_callback(self._links.discard)
+        return task
 
     async def run(self):
         try:
             await retry_forever(self._lobby)
         finally:
-            for task in [*self._out.values(), *self._in.values()]:
-                task.cancel()
+            for task in self._links:
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*self._links, return_exceptions=True)
+            self._out.clear()
+            self._in.clear()
+            self.members.clear()
 
     def open(self, peer):
         self._wanted.add(peer)
@@ -1251,7 +1083,7 @@ class Group:
                 tasks.pop(peer).cancel()
         wanted = (self._wanted & members) | {p for p in members if p.startswith(self.auto)}
         for peer in wanted - set(self._out):
-            self._out[peer] = asyncio.create_task(retry_forever(lambda peer=peer: self._call(peer)))
+            self._out[peer] = self._spawn(retry_forever(lambda peer=peer: self._call(peer)))
 
     async def _call(self, peer):
         if self._ws is None:
@@ -1269,18 +1101,15 @@ class Group:
                 await self._link(pair_room(self.room, peer, self.me), self.serve, peer)
             if self._in.get(peer) is task:
                 del self._in[peer]
-        task = self._in[peer] = asyncio.create_task(once())
+        task = self._in[peer] = self._spawn(once())
 
     async def _link(self, room, handler, peer):
-        socket = await P2PSocket.connect(
+        async with await P2PSocket.connect(
             self.signal_url, room, access_key=self.access_key,
             direct_timeout=15, peer_timeout=15,
             psk=hashlib.sha256(f"{self.room}:psk".encode()).digest(),  # 组 UUID 绑进密钥, 防信令中间人
-        )
-        try:
+        ) as socket:
             await handler(socket, peer)
-        finally:
-            await socket.close()
 
 
 class HubUnion:
@@ -1293,6 +1122,7 @@ class HubUnion:
 
     def __init__(self, timeout=22):
         self.hubs, self.rows, self.timeout = {}, {}, timeout  # rows: hub -> (psig, rows)
+        self.connected = asyncio.Event()
         self.lost = {}  # 刚断线的 hub -> 时刻: 宽限期内保留它的会话行, 重连时界面不闪
         self._pending, self._seq = {}, 0
 
@@ -1300,6 +1130,7 @@ class HubUnion:
         hub = peer.split(":", 1)[-1]
         _claim_receiver(socket, self)
         self.hubs[hub] = socket
+        self.connected.set()
         self.lost.pop(hub, None)
         try:
             while True:
@@ -1311,6 +1142,8 @@ class HubUnion:
         finally:
             if self.hubs.get(hub) is socket:
                 del self.hubs[hub]
+                if not self.hubs:
+                    self.connected.clear()
                 self.lost[hub] = time.monotonic()
             _release_receiver(socket, self)
 
@@ -1386,8 +1219,7 @@ connect = P2PSocket.connect
 
 __all__ = [
     "DEFAULT_ACCESS_KEY", "ROOMS_FILE", "Invite", "P2PSocket", "Signal",
-    "HTTPExporter", "HTTPLocalProxy", "export_http", "mount_http",
-    "connect", "connect_code", "connect_saved", "create_code", "load_room",
+    "HTTPExporter", "export_http",
+    "connect", "connect_code", "create_code", "load_room",
     "save_room", "signed_url", "Group", "HubUnion", "pair_room", "retry_forever",
 ]
-

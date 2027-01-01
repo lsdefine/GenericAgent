@@ -6,13 +6,13 @@ export function chatLayout({ h, empty, body, composer }) {
 
 // Main chat only. Arrange the live controls here; keep the editor's ref and handlers.
 export function composerLayout(props) {
-  const { h, status, files, popovers, menu, skills, modelSelector, submit } = props;
+  const { h, files, menu, modelSelector, submit } = props;
   const { input, selector, loopButton, btw } = useComposerControls(props);
   const row = (name, ...children) => h('div', { key: name, 'data-slot': `composer-${name}` }, ...children);
   return [
-    row('meta', status, h(TurnStats, { ...props, key: props.sid })),
-    row('surface', files, popovers, row('input-row', input),
-      row('toolbar', row('toolbar-left', menu, skills, selector, loopButton), row('toolbar-right', modelSelector, btw, submit))),
+    row('meta', h(TurnStats, { ...props, key: props.sid })),
+    row('surface', files, row('input-row', input),
+      row('toolbar', row('toolbar-left', menu, selector, loopButton), row('toolbar-right', modelSelector, btw, submit))),
   ];
 }
 
@@ -141,7 +141,7 @@ function iconForExt(name) {
   return '◎';
 }
 
-export function userMessage({ h, Fragment, content, msgId, images, files, imageUrl, skill, clamped, textRef }) {
+export function userMessage({ h, Fragment, content, msgId, images, files, imageUrl, clamped, textRef }) {
   if (!content && !images?.length && !files?.length) return null;
   const slot = (name, props = {}) => ({ 'data-slot': name, ...props });
   return h(Fragment, null,
@@ -155,8 +155,5 @@ export function userMessage({ h, Fragment, content, msgId, images, files, imageU
     h('div', slot('aui_user-message-root', { id: msgId ? `msg-${msgId}` : undefined,
       'data-msg-id': msgId || undefined, 'data-role': 'user' }),
       h('div', slot('user-bubble', { 'data-clamped': clamped || undefined }),
-        h('div', slot('user-bubble-text', { ref: textRef }), skill
-          ? h(Fragment, null, h('span', { className: 'skill-chip' }, `/${skill.id}`),
-              skill.rest && h(Fragment, null, ' ', skill.rest))
-          : content))));
+        h('div', slot('user-bubble-text', { ref: textRef }), content))));
 }

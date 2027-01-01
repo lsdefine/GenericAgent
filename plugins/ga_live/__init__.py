@@ -164,11 +164,11 @@ def _launch(path, audio, demo, video, mic_path):
 
 def attach(handler, *, video='screen', audio='default', demo=False):
     """Start once per task and return the recording path. Demo uses no devices.
-
-    With explicit consent, video='camera' or a camera name replaces screen capture.
-    HTTP(S)/RTSP(S) video URLs are video-only; authenticate outside Live.
-    Use audio='none' for silent video. On Linux select cameras by /dev/videoN.
+    With consent, use 'camera' or a device name (/dev/videoN on Linux) instead of screen.
+    Authenticate HTTP(S)/RTSP(S) outside Live. Audio selects a local microphone.
     """
+    if not isinstance(audio, str) or audio.strip().lower() in ('', 'none'):
+        raise ValueError('Specify a microphone or use default')
     if not isinstance(video, str) or not video.strip() or (demo and video != 'screen'):
         raise ValueError('Specify a video source or demo mode, not both')
     if recorder.is_stream(video) and sys.platform != 'darwin':
